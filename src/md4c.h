@@ -302,8 +302,8 @@ typedef enum MD_ALIGN {
  *     substrings can appear. This could change only if the specification
  *     changes.
  */
-typedef struct MD_VIEW MD_ATTRIBUTE {
-    const MD_CHAR* MD_NULLABLE MD_COUNTED_BY_OR_NULL(size) text;
+typedef struct MD_ATTRIBUTE {
+    const MD_CHAR* MD_UNCHECKED MD_NULLABLE text;
     MD_SIZE size;
     /* The count of substrings is implicit (see above), so these cannot carry
      * a bound in a Safe C build; a reader finds it with the invariants above. */
