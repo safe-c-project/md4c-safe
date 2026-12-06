@@ -5529,13 +5529,27 @@ md_block_at(MD_CTX* ctx, int byte_off)
 __unsafe static inline MD_LINE* __counted_by(n_lines)
 md_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
 {
-    return (MD_LINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
+    /* The cast's own check traps wrongly at -O1 and above (see PORT.md), so
+     * check the bounds here and forge. */
+    char* __bidi_indexable p = bytes + block_off + sizeof(MD_BLOCK);
+#ifdef __SAFE_C__
+    if(block_off < 0  ||  (char*) __ptr_upper_bound(p) - (char*) p < (long) (n_lines * sizeof(MD_LINE)))
+        abort();
+#endif
+    return __unsafe_forge_bidi_indexable(MD_LINE*, p, n_lines * sizeof(MD_LINE));
 }
 
 __unsafe static inline MD_VERBATIMLINE* __counted_by(n_lines)
 md_verbatim_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
 {
-    return (MD_VERBATIMLINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
+    /* The cast's own check traps wrongly at -O1 and above (see PORT.md), so
+     * check the bounds here and forge. */
+    char* __bidi_indexable p = bytes + block_off + sizeof(MD_BLOCK);
+#ifdef __SAFE_C__
+    if(block_off < 0  ||  (char*) __ptr_upper_bound(p) - (char*) p < (long) (n_lines * sizeof(MD_VERBATIMLINE)))
+        abort();
+#endif
+    return __unsafe_forge_bidi_indexable(MD_VERBATIMLINE*, p, n_lines * sizeof(MD_VERBATIMLINE));
 }
 
 static inline MD_LINE* __counted_by(n_lines)
@@ -5729,7 +5743,7 @@ md_process_leaf_block(MD_CTX* ctx, char* __bidi_indexable bytes, int block_off)
             if(block->data != 0) {
                 clean_fence_code_detail = true;
                 MD_CHECK(md_setup_fenced_code_detail(ctx,
-                            &md_verbatim_lines_at(bytes, block_off, block->n_lines)[0],
+                            md_verbatim_lines_at(bytes, block_off, 1),
                             &det.code, &info_build, &lang_build));
             }
             break;
