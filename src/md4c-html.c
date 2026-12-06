@@ -74,7 +74,7 @@ struct MD_HTML_tag {
 static inline void
 render_verbatim(MD_HTML* r, const MD_CHAR* __counted_by(size) text, MD_SIZE size)
 {
-    r->process_output(text, size, r->userdata);
+    __unsafe { r->process_output(text, size, r->userdata); }
 }
 
 static inline void
@@ -256,34 +256,42 @@ render_entity(MD_HTML* r, const MD_CHAR* __counted_by(size) text, MD_SIZE size,
     fn_append(r, text, size);
 }
 
-/* MD_ATTRIBUTE keeps the number of substrings implicit: substr_offsets is
- * ascending and ends with an offset equal to size, and substr_types has one
- * entry per substring. These three functions are the only unchecked reads of
- * those arrays; render_attribute_parts is bounds-checked. */
+/* MD_ATTRIBUTE keeps its text, and the number of substrings, implicit:
+ * substr_offsets is ascending and ends with an offset equal to size, and
+ * substr_types has one entry per substring. The __unsafe blocks in these four
+ * functions are the only reads of those pointers; render_attribute_parts is
+ * bounds-checked. */
 __unsafe static MD_SIZE
 attribute_offset_count(const MD_ATTRIBUTE* attr)
 {
-    /* The loop stops at the terminating offset, so it reads only what md4c.c wrote. */
-    const MD_OFFSET* offs = __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, UINT_MAX);
     MD_SIZE n = 0;
 
+    /* The loop stops at the terminating offset, so it reads only what md4c.c wrote. */
+    const MD_OFFSET* offs = __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, UINT_MAX);
     while(offs[n] < attr->size)
         n++;
     return n + 1;
 }
 
-__unsafe static const MD_TEXTTYPE* __counted_by(m - 1)
-attribute_types(const MD_TEXTTYPE* types, MD_SIZE m)
+static const MD_TEXTTYPE* __counted_by(m - 1)
+attribute_types(const MD_ATTRIBUTE* attr, MD_SIZE m)
 {
     /* m - 1 substrings, one type each. */
-    return __unsafe_forge_bidi_indexable(const MD_TEXTTYPE*, types, m - 1);
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_TEXTTYPE*, attr->substr_types, m - 1); }
 }
 
-__unsafe static const MD_OFFSET* __counted_by(m)
-attribute_offsets(const MD_OFFSET* offsets, MD_SIZE m)
+static const MD_OFFSET* __counted_by(m)
+attribute_offsets(const MD_ATTRIBUTE* attr, MD_SIZE m)
 {
     /* m - 1 substrings plus the terminating offset. */
-    return __unsafe_forge_bidi_indexable(const MD_OFFSET*, offsets, m);
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, m); }
+}
+
+/* The text of an attribute: size characters, or null. */
+static const MD_CHAR* _Nullable __counted_by_or_null(size)
+attribute_text(const MD_ATTRIBUTE* attr, MD_SIZE size)
+{
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_CHAR* _Nullable, attr->text, size); }
 }
 
 static void
@@ -318,8 +326,8 @@ render_attribute(MD_HTML* r, const MD_ATTRIBUTE* attr,
 {
     MD_SIZE m = attribute_offset_count(attr);
 
-    render_attribute_parts(r, attr->text, attr->size,
-                           attribute_types(attr->substr_types, m), attribute_offsets(attr->substr_offsets, m), m,
+    render_attribute_parts(r, attribute_text(attr, attr->size), attr->size,
+                           attribute_types(attr, m), attribute_offsets(attr, m), m,
                            fn_append);
 }
 
@@ -394,9 +402,10 @@ render_open_code_block(MD_HTML* r, const MD_BLOCK_CODE_DETAIL* det)
     RENDER_VERBATIM(r, "<pre><code");
 
     /* If known, output the HTML 5 attribute class="language-LANGNAME". */
-    if(det->lang.text != NULL) {
+    const MD_CHAR* _Nullable lang = attribute_text(&det->lang, det->lang.size);
+    if(lang != NULL) {
         RENDER_VERBATIM(r, " class=\"");
-        if(det->lang.size < 9  ||  memcmp(det->lang.text, "language-", 9) != 0) {
+        if(det->lang.size < 9  ||  memcmp(lang, "language-", 9) != 0) {
             RENDER_VERBATIM(r, "language-");
         }
         render_attribute(r, &det->lang, render_html_escaped);
@@ -710,7 +719,10 @@ md_html(const MD_CHAR* _Nullable __counted_by_or_null(input_size) input, MD_SIZE
         void (*process_output)(const MD_CHAR* __counted_by(size), MD_SIZE size, void* _Nullable),
         void* _Nullable userdata, unsigned parser_flags, unsigned renderer_flags)
 {
-    MD_HTML render = { process_output, userdata, renderer_flags, 0, { 0 } };
+    MD_HTML render = { 0 };
+    render.process_output = process_output;
+    render.userdata = userdata;
+    render.flags = renderer_flags;
     int i;
 
     MD_PARSER parser = {
@@ -745,9 +757,13 @@ md_html(const MD_CHAR* _Nullable __counted_by_or_null(input_size) input, MD_SIZE
     }
 
     if(input == NULL)
-        return md_parse(NULL, 0, &parser, user_from_html(&render));
+        {
+        void* __single user = user_from_html(&render);
+        return md_parse(NULL, 0, &parser, user);
+    }
     {
         _Slice(const MD_CHAR, body, input, skip, input_size - skip);
-        return md_parse(body, body_n, &parser, user_from_html(&render));
+        void* __single user = user_from_html(&render);
+        return md_parse(body, body_n, &parser, user);
     }
 }
