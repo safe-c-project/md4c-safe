@@ -112,7 +112,8 @@ membuf_fini(struct membuffer* _Empties buf)
     buf->size = 0;
 }
 
-static void
+/* Out of line: the append path is per output chunk, growth is rare. */
+static __attribute__((noinline)) void
 membuf_grow(struct membuffer* buf, size_t new_asize)
 {
     char* _Owned _Nullable p = realloc(_Take(buf->data), new_asize);

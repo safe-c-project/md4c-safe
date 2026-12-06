@@ -33,6 +33,7 @@
 
 #include "md4c.h"
 #include "safec.h"
+#include "md4c-scan.h"
 
 
 /*****************************
@@ -1530,13 +1531,18 @@ md_build_attr_append_substr(const MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
     return 0;
 }
 
-static void
+static inline void
 md_free_attribute(const MD_CTX* ctx, MD_ATTRIBUTE_BUILD* _Empties build)
 {
     MD_UNUSED(ctx);
-    free(_Take(build->text));
-    free(_Take(build->substr_types));
-    free(_Take(build->substr_offsets));
+    /* Most builds are trivial (nothing allocated); skipping free(NULL) here
+     * is measurable, every leaf block and link frees several builds. */
+    if(build->text != NULL)
+        free(_Take(build->text));
+    if(build->substr_types != NULL)
+        free(_Take(build->substr_types));
+    if(build->substr_offsets != NULL)
+        free(_Take(build->substr_offsets));
     _Set(build->text, build->text_size, NULL, 0);
     _Set(build->substr_types, build->substr_alloc, NULL, 0);
     _Set(build->substr_offsets, build->substr_offsets_alloc, NULL, 0);
@@ -2851,23 +2857,30 @@ md_opener_stack(const MD_CTX* ctx, int mark_index)
     }
 }
 
-static MD_MARK* _Nullable
-md_add_mark(MD_CTX* ctx)
+/* Out of line so that md_add_mark(), called per mark, inlines into the
+ * scanners: Safe C's realloc also zeroes the new tail, which is a lot of code. */
+static __attribute__((noinline)) int
+md_grow_marks(MD_CTX* ctx)
 {
-    if(ctx->n_marks >= ctx->alloc_marks) {
-        int new_alloc = (ctx->alloc_marks > 0
-                ? ctx->alloc_marks + ctx->alloc_marks / 2
-                : 64);
-        MD_MARK* _Owned _Nullable new_marks =
-                    realloc(_Take(ctx->marks), new_alloc * sizeof(MD_MARK));
-        if(new_marks == NULL) {
-            MD_LOG("realloc() failed.");
-            return NULL;
-        }
-
-        _Set(ctx->marks, ctx->alloc_marks, new_marks, new_alloc);
+    int new_alloc = (ctx->alloc_marks > 0
+            ? ctx->alloc_marks + ctx->alloc_marks / 2
+            : 64);
+    MD_MARK* _Owned _Nullable new_marks =
+                realloc(_Take(ctx->marks), new_alloc * sizeof(MD_MARK));
+    if(new_marks == NULL) {
+        MD_LOG("realloc() failed.");
+        return -1;
     }
 
+    _Set(ctx->marks, ctx->alloc_marks, new_marks, new_alloc);
+    return 0;
+}
+
+static inline MD_MARK* _Nullable
+md_add_mark(MD_CTX* ctx)
+{
+    if(ctx->n_marks >= ctx->alloc_marks  &&  md_grow_marks(ctx) != 0)
+        return NULL;
     if(ctx->marks == NULL)
         return NULL;
     return &MARKS[ctx->n_marks++];
@@ -3258,12 +3271,16 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZ
     #define IS_MARK_CHAR(off)   (ctx->mark_char_map[(unsigned char) CH(off)])
 #endif
 
+#ifndef MD4C_USE_UTF16
+            off = (OFF) md_scan(ctx->text, ctx->size, off, line->end, ctx->mark_char_map, 0xff);
+#else
             /* Optimization: Use some loop unrolling. */
             while(off + 3 < line->end  &&  !IS_MARK_CHAR(off+0)  &&  !IS_MARK_CHAR(off+1)
                                        &&  !IS_MARK_CHAR(off+2)  &&  !IS_MARK_CHAR(off+3))
                 off += 4;
             while(off < line->end  &&  !IS_MARK_CHAR(off+0))
                 off++;
+#endif
 
             if(off >= line->end)
                 break;

@@ -30,6 +30,7 @@
 #include "safec.h"
 #include "md4c-html.h"
 #include "entity.h"
+#include "md4c-scan.h"
 
 
 #ifdef _WIN32
@@ -97,16 +98,8 @@ render_html_escaped(MD_HTML* r, const MD_CHAR* __counted_by(size) data, MD_SIZE 
     MD_OFFSET beg = 0;
     MD_OFFSET off = 0;
 
-    /* Some characters need to be escaped in normal HTML text. */
-    #define NEED_HTML_ESC(ch)   (r->escape_map[(unsigned char)(ch)] & NEED_HTML_ESC_FLAG)
-
     while(1) {
-        /* Optimization: Use some loop unrolling. */
-        while(off + 3 < size  &&  !NEED_HTML_ESC(data[off+0])  &&  !NEED_HTML_ESC(data[off+1])
-                              &&  !NEED_HTML_ESC(data[off+2])  &&  !NEED_HTML_ESC(data[off+3]))
-            off += 4;
-        while(off < size  &&  !NEED_HTML_ESC(data[off]))
-            off++;
+        off = (MD_OFFSET) md_scan(data, size, off, size, r->escape_map, NEED_HTML_ESC_FLAG);
 
         if(off > beg)
             render_verbatim(r, data + beg, off - beg);
