@@ -1,7 +1,8 @@
 #!/bin/bash
 # Safe C gate: every file compiles under -fsafe-c with 0 errors and 0 trap
 # warnings, md4c's test suites give the same results as upstream, and md2html
-# output on the spec files is byte-identical to upstream's.
+# output on the spec files is byte-identical to upstream's, and the unchecked
+# kernels keep their ESBMC proofs (tests/safec-esbmc.sh).
 # Usage: tests/safec-gate.sh [clang]   (upstream = branch main of this repo)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -63,6 +64,11 @@ for s in test/*.txt README.md; do
 done
 echo "md2html outputs byte-identical: $same, different: $diffs"
 [ "$diffs" -eq 0 ] || fail=1
+
+# The kernels compiled without run-time checks must keep their ESBMC proofs.
+# SAFEC_NO_ESBMC=1 skips them, and says so.
+if [ "${SAFEC_NO_ESBMC:-0}" = 1 ]; then echo "ESBMC proofs: SKIPPED (SAFEC_NO_ESBMC=1)"
+elif ! tests/safec-esbmc.sh; then fail=1; fi
 
 unsafe=$(cat src/*.c src/*.h md2html/*.c md2html/*.h | grep -cE '__unsafe' || true)
 echo "Safe C errors: $errors  trap warnings: $traps  __unsafe lines: $unsafe"
