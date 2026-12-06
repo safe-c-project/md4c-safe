@@ -30,6 +30,24 @@
     extern "C" {
 #endif
 
+/* Safe C (clang -fsafe-c) annotations. Other compilers see nothing, so
+ * the API and ABI are the same for every compiler. */
+#if defined __SAFE_C__
+    #define MD_COUNTED_BY(n)            __counted_by(n)
+    #define MD_COUNTED_BY_OR_NULL(n)    __counted_by_or_null(n)
+    #define MD_NULLABLE                 _Nullable
+    #define MD_UNCHECKED                _Unchecked
+    #define MD_STATIC                   _Static
+    #define MD_VIEW                     _View
+#else
+    #define MD_COUNTED_BY(n)
+    #define MD_COUNTED_BY_OR_NULL(n)
+    #define MD_NULLABLE
+    #define MD_UNCHECKED
+    #define MD_STATIC
+    #define MD_VIEW
+#endif
+
 #if defined MD4C_USE_UTF16
     /* Magic to support UTF-16. Note that in order to use it, you have to define
      * the macro MD4C_USE_UTF16 both when building MD4C as well as when
@@ -284,11 +302,13 @@ typedef enum MD_ALIGN {
  *     substrings can appear. This could change only if the specification
  *     changes.
  */
-typedef struct MD_ATTRIBUTE {
-    const MD_CHAR* text;
+typedef struct MD_VIEW MD_ATTRIBUTE {
+    const MD_CHAR* MD_NULLABLE MD_COUNTED_BY_OR_NULL(size) text;
     MD_SIZE size;
-    const MD_TEXTTYPE* substr_types;
-    const MD_OFFSET* substr_offsets;
+    /* The count of substrings is implicit (see above), so these cannot carry
+     * a bound in a Safe C build; a reader finds it with the invariants above. */
+    const MD_TEXTTYPE* MD_UNCHECKED substr_types;
+    const MD_OFFSET* MD_UNCHECKED substr_offsets;
 } MD_ATTRIBUTE;
 
 
@@ -448,13 +468,13 @@ typedef struct MD_PARSER {
      * Any rendering callback may abort further parsing of the document by
      * returning non-zero.
      */
-    int (*enter_block)(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* /*userdata*/);
-    int (*leave_block)(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* /*userdata*/);
+    int (*enter_block)(MD_BLOCKTYPE /*type*/, void* MD_NULLABLE /*detail*/, void* MD_NULLABLE /*userdata*/);
+    int (*leave_block)(MD_BLOCKTYPE /*type*/, void* MD_NULLABLE /*detail*/, void* MD_NULLABLE /*userdata*/);
 
-    int (*enter_span)(MD_SPANTYPE /*type*/, void* /*detail*/, void* /*userdata*/);
-    int (*leave_span)(MD_SPANTYPE /*type*/, void* /*detail*/, void* /*userdata*/);
+    int (*enter_span)(MD_SPANTYPE /*type*/, void* MD_NULLABLE /*detail*/, void* MD_NULLABLE /*userdata*/);
+    int (*leave_span)(MD_SPANTYPE /*type*/, void* MD_NULLABLE /*detail*/, void* MD_NULLABLE /*userdata*/);
 
-    int (*text)(MD_TEXTTYPE /*type*/, const MD_CHAR* /*text*/, MD_SIZE /*size*/, void* /*userdata*/);
+    int (*text)(MD_TEXTTYPE /*type*/, const MD_CHAR* MD_COUNTED_BY(size) /*text*/, MD_SIZE size, void* MD_NULLABLE /*userdata*/);
 
     /* Debug callback. Optional (may be NULL).
      *
@@ -463,11 +483,11 @@ typedef struct MD_PARSER {
      * it is not intended to provide any errors suitable for displaying to an
      * end user.
      */
-    void (*debug_log)(const char* /*msg*/, void* /*userdata*/);
+    void (*MD_NULLABLE debug_log)(const char* /*msg*/, void* MD_NULLABLE /*userdata*/);
 
     /* Reserved. Set to NULL.
      */
-    void (*syntax)(void);
+    void (*MD_NULLABLE syntax)(void);
 } MD_PARSER;
 
 
@@ -485,7 +505,8 @@ typedef MD_PARSER MD_RENDERER;
  * fails), -1 is returned. If the processing is aborted due any callback
  * returning non-zero, the return value of the callback is returned.
  */
-int md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userdata);
+int md_parse(const MD_CHAR* MD_NULLABLE MD_COUNTED_BY_OR_NULL(size) text, MD_SIZE size,
+             const MD_PARSER* parser, void* MD_NULLABLE userdata);
 
 
 #ifdef __cplusplus
