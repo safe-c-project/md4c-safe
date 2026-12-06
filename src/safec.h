@@ -315,8 +315,8 @@ __safec_size_t wcstombs(char *__sized_by_or_null(__n) __dst,
 #else
 #define _Private
 #endif
-/* Move an owned pointer out of a field or global, leaving null (and a zero
-   count): free(_Take(n->next)). Like Rust's Option::take. */
+/* Move an owned pointer out of a field or global, leaving null (a counted pointer keeps its bounds and count):
+   free(_Take(n->next)). Like Rust's Option::take. */
 #if (defined(__SAFE_C__) && !defined(__SAFEC_EDITOR))
 #define _Take(lv) __builtin_safec_take(lv)
 #else

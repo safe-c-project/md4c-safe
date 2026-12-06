@@ -1971,24 +1971,6 @@ md_add_label_def(MD_LABEL_HASH_TABLE* table, int label_in_pool, OFF label_off, S
 
 /* Appends the text of the lines between beg and end to ctx->pool, merged as
  * md_merge_lines() does. */
-#ifndef __SAFE_C__
-    #define __unsafe_forge_bidi_indexable(T, p, size)   ((T) (p))
-#endif
-
-/* _Take() returns a 1-element pointer: the count of the field it empties is
- * lost. These give a moved-out buffer its bounds back. */
-__unsafe static CHAR* _Owned _Nullable __counted_by_or_null(n)
-md_rebound_chars(CHAR* _Owned _Nullable p, SZ n)
-{
-    return __unsafe_forge_bidi_indexable(CHAR*, p, n * sizeof(CHAR));
-}
-
-__unsafe static MD_LINE* _Owned _Nullable __counted_by_or_null(n)
-md_rebound_lines(MD_LINE* _Owned _Nullable p, SZ n)
-{
-    return __unsafe_forge_bidi_indexable(MD_LINE*, p, n * sizeof(MD_LINE));
-}
-
 static int
 md_merge_lines_to_pool(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* __counted_by(n_lines) lines,
                        MD_SIZE n_lines, CHAR line_break_replacement_char, OFF* p_off, SZ* p_size)
@@ -1998,7 +1980,7 @@ md_merge_lines_to_pool(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* __counted_b
     SZ alloc = 0;
     CHAR* _Owned _Nullable __counted_by_or_null(alloc) pool = NULL;
 
-    _Set(pool, alloc, md_rebound_chars(_Take(ctx->pool), old_alloc), old_alloc);
+    _Set(pool, alloc, _Take(ctx->pool), old_alloc);
 
     if(need > alloc) {
         SZ new_alloc = need + need / 2 + 64;
@@ -5165,7 +5147,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_S
                         /* The callback gets the buffer while ctx changes: move
                          * it out of ctx meanwhile. */
                         old_size = ctx->alloc_buffer;
-                        _Set(buffer, buffer_size, md_rebound_chars(_Take(ctx->buffer), old_size), old_size);
+                        _Set(buffer, buffer_size, _Take(ctx->buffer), old_size);
                         if(buffer == NULL) {
                             ret = -1;
                             goto abort;
@@ -5529,27 +5511,13 @@ md_block_at(MD_CTX* ctx, int byte_off)
 __unsafe static inline MD_LINE* __counted_by(n_lines)
 md_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
 {
-    /* The cast's own check traps wrongly at -O1 and above (see PORT.md), so
-     * check the bounds here and forge. */
-    char* __bidi_indexable p = bytes + block_off + sizeof(MD_BLOCK);
-#ifdef __SAFE_C__
-    if(block_off < 0  ||  (char*) __ptr_upper_bound(p) - (char*) p < (long) (n_lines * sizeof(MD_LINE)))
-        abort();
-#endif
-    return __unsafe_forge_bidi_indexable(MD_LINE*, p, n_lines * sizeof(MD_LINE));
+    return (MD_LINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
 }
 
 __unsafe static inline MD_VERBATIMLINE* __counted_by(n_lines)
 md_verbatim_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
 {
-    /* The cast's own check traps wrongly at -O1 and above (see PORT.md), so
-     * check the bounds here and forge. */
-    char* __bidi_indexable p = bytes + block_off + sizeof(MD_BLOCK);
-#ifdef __SAFE_C__
-    if(block_off < 0  ||  (char*) __ptr_upper_bound(p) - (char*) p < (long) (n_lines * sizeof(MD_VERBATIMLINE)))
-        abort();
-#endif
-    return __unsafe_forge_bidi_indexable(MD_VERBATIMLINE*, p, n_lines * sizeof(MD_VERBATIMLINE));
+    return (MD_VERBATIMLINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
 }
 
 static inline MD_LINE* __counted_by(n_lines)
@@ -5927,7 +5895,7 @@ md_process_all_blocks(MD_CTX* ctx)
     int old_alloc = ctx->alloc_block_bytes;
     int alloc = 0;
     char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
-    _Set(bytes, alloc, md_rebound_chars(_Take(ctx->block_bytes), old_alloc), old_alloc);
+    _Set(bytes, alloc, _Take(ctx->block_bytes), old_alloc);
     int ret;
 
     if(bytes == NULL)
@@ -6082,7 +6050,7 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
         int old_alloc = ctx->alloc_block_bytes;
         int alloc = 0;
         char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
-        _Set(bytes, alloc, md_rebound_chars(_Take(ctx->block_bytes), old_alloc), old_alloc);
+        _Set(bytes, alloc, _Take(ctx->block_bytes), old_alloc);
         if(bytes == NULL)
             return -1;
         n = md_scan_ref_defs(ctx, md_lines_at(bytes, ctx->current_block, n_lines), n_lines);
@@ -7610,7 +7578,7 @@ md_process_footnote_defs(MD_CTX* ctx)
     /* Processing changes ctx while it reads the lines, so move the footnote
      * lines out of ctx meanwhile. */
     old_alloc = ctx->alloc_footnote_lines;
-    _Set(lines, alloc_lines, md_rebound_lines(_Take(ctx->footnote_lines), old_alloc), old_alloc);
+    _Set(lines, alloc_lines, _Take(ctx->footnote_lines), old_alloc);
     if(lines == NULL) {
         ret = -1;
         goto abort;
