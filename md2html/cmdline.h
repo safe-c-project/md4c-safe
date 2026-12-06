@@ -26,6 +26,14 @@
 #ifndef CRE_CMDLINE_H
 #define CRE_CMDLINE_H
 
+#include <stddef.h>
+
+#include "safec.h"
+
+#if defined(__clang__)
+#pragma clang assume_nonnull begin
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -79,7 +87,7 @@ extern "C" {
 
 typedef struct CMDLINE_OPTION {
     char shortname;         /* Short (single char) option or 0. */
-    const char* longname;   /* Long name (after "--") or NULL. */
+    const char* _Static _Nullable longname;   /* Long name (after "--") or NULL. */
     int id;                 /* Non-zero ID to identify the option in the callback; or zero to denote end of options list. */
     unsigned flags;         /* Bitmask of CMDLINE_OPTFLAG_xxxx flags. */
 } CMDLINE_OPTION;
@@ -89,8 +97,8 @@ typedef struct CMDLINE_OPTION {
  * with the given options (except argv[0] which is ignored).
  *
  * The caller must specify the list of supported options in the 1st parameter
- * of the function. The array must end with a record whose CMDLINE_OPTION::id
- * is set to zero.
+ * of the function: nopt records, in the 2nd. A trailing record with
+ * CMDLINE_OPTION::id set to zero is allowed but not needed (and not counted).
  *
  * The provided callback function is called for each option on the command
  * line so that:
@@ -140,10 +148,15 @@ typedef struct CMDLINE_OPTION {
  * cmdline_read() propagates the same return value to the caller.
  */
 
-int cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
-        int (*callback)(int /*id*/, const char* /*arg*/, void* /*userdata*/),
-        void* userdata);
+int cmdline_read(const CMDLINE_OPTION* __counted_by(nopt) options, size_t nopt,
+        int argc, const char* _Nonnull __null_terminated _Static const* _Nonnull __counted_by(argc) argv,
+        int (*callback)(int /*id*/, const char* _Nullable /*arg*/, void* _Nullable /*userdata*/),
+        void* _Nullable userdata);
 
+
+#if defined(__clang__)
+#pragma clang assume_nonnull end
+#endif
 
 #ifdef __cplusplus
 }  /* extern "C" { */

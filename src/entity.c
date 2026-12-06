@@ -23,7 +23,7 @@
  * IN THE SOFTWARE.
  */
 
-#include <string.h>
+#include "safec.h"
  
 #include "entity.h"
 
@@ -2158,29 +2158,42 @@ static const ENTITY ENTITY_MAP[] = {
 };
 
 
-typedef struct ENTITY_KEY_tag ENTITY_KEY;
-struct ENTITY_KEY_tag {
-    const char* name;
-    size_t name_size;
-};
-
+/* Same as strncmp(key, name, key_size), but the key is a counted buffer. */
 static int
-entity_cmp(const void* p_key, const void* p_entity)
+entity_cmp(const char* __counted_by(key_size) key, size_t key_size,
+           const char* name)
 {
-    ENTITY_KEY* key = (ENTITY_KEY*) p_key;
-    ENTITY* ent = (ENTITY*) p_entity;
+    size_t i;
 
-    return strncmp(key->name, ent->name, key->name_size);
+    for(i = 0; i < key_size; i++) {
+        unsigned char k = (unsigned char) key[i];
+        unsigned char e = (unsigned char) *name;
+
+        if(k != e)
+            return (int) k - (int) e;
+        if(e == '\0')
+            return 0;
+        name++;
+    }
+    return 0;
 }
 
 const ENTITY*
-entity_lookup(const char* name, size_t name_size)
+entity_lookup(const char* __counted_by(name_size) name, size_t name_size)
 {
-    ENTITY_KEY key = { name, name_size };
+    size_t lo = 0;
+    size_t hi = sizeof(ENTITY_MAP) / sizeof(ENTITY_MAP[0]);
 
-    return bsearch(&key,
-                   ENTITY_MAP,
-                   sizeof(ENTITY_MAP) / sizeof(ENTITY_MAP[0]),
-                   sizeof(ENTITY),
-                   entity_cmp);
+    while(lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = entity_cmp(name, name_size, ENTITY_MAP[mid].name);
+
+        if(cmp == 0)
+            return &ENTITY_MAP[mid];
+        if(cmp < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
 }
