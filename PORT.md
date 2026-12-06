@@ -85,7 +85,7 @@ frame, then md_analyze_inlines, memmove and md2html's process_output. The
 _No_bounds_checks` kernels for render_html_escaped and the membuf append,
 each proved with ESBMC as the zstd port did; not done.
 
-## Compiler asks (repros in asks/)
+## Compiler asks (repros in safec-asks/)
 
 1. **Accepted program traps at run time: `_Take()` drops the count.**
    `_Take(s->p)` of a `__counted_by` field returns a 1-element pointer and
