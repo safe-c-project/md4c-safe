@@ -1584,7 +1584,7 @@ md_build_attribute(const MD_CTX* ctx, const CHAR* _Nullable __counted_by_or_null
         goto abort;
     }
     free(_Take(build->text));
-    _Set(build->text, build->text_size, _Take(text), raw_size);
+    _Set(build->text, build->text_size, text, raw_size);
     if(build->text == NULL)
         goto abort;
 
@@ -1971,13 +1971,34 @@ md_add_label_def(MD_LABEL_HASH_TABLE* table, int label_in_pool, OFF label_off, S
 
 /* Appends the text of the lines between beg and end to ctx->pool, merged as
  * md_merge_lines() does. */
+#ifndef __SAFE_C__
+    #define __unsafe_forge_bidi_indexable(T, p, size)   ((T) (p))
+#endif
+
+/* _Take() returns a 1-element pointer: the count of the field it empties is
+ * lost. These give a moved-out buffer its bounds back. */
+__unsafe static CHAR* _Owned _Nullable __counted_by_or_null(n)
+md_rebound_chars(CHAR* _Owned _Nullable p, SZ n)
+{
+    return __unsafe_forge_bidi_indexable(CHAR*, p, n * sizeof(CHAR));
+}
+
+__unsafe static MD_LINE* _Owned _Nullable __counted_by_or_null(n)
+md_rebound_lines(MD_LINE* _Owned _Nullable p, SZ n)
+{
+    return __unsafe_forge_bidi_indexable(MD_LINE*, p, n * sizeof(MD_LINE));
+}
+
 static int
 md_merge_lines_to_pool(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* __counted_by(n_lines) lines,
                        MD_SIZE n_lines, CHAR line_break_replacement_char, OFF* p_off, SZ* p_size)
 {
     SZ need = ctx->n_pool + (end - beg);
-    SZ alloc = ctx->alloc_pool;
-    CHAR* _Owned _Nullable pool = _Take(ctx->pool);
+    SZ old_alloc = ctx->alloc_pool;
+    SZ alloc = 0;
+    CHAR* _Owned _Nullable __counted_by_or_null(alloc) pool = NULL;
+
+    _Set(pool, alloc, md_rebound_chars(_Take(ctx->pool), old_alloc), old_alloc);
 
     if(need > alloc) {
         SZ new_alloc = need + need / 2 + 64;
@@ -5132,7 +5153,9 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_S
                     if(opener->ch == '.' ||
                         (ISANYOF2_(opener->ch, _T('@'), _T('<')) && (opener->flags & MD_MARK_AUTOLINK_MISSING_MAILTO)))
                     {
-                        CHAR* _Owned _Nullable buffer;
+                        SZ old_size;
+                        SZ buffer_size = 0;
+                        CHAR* _Owned _Nullable __sized_by_or_null(buffer_size) buffer = NULL;
                         int mark_i = (int) (mark - MARKS);
                         int is_www = (opener->ch == '.');
                         int is_valid = (closer->flags & MD_MARK_VALIDPERMISSIVEAUTOLINK);
@@ -5141,7 +5164,8 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_S
                         MD_TEMP_BUFFER((dest_size + 7) * sizeof(CHAR));
                         /* The callback gets the buffer while ctx changes: move
                          * it out of ctx meanwhile. */
-                        buffer = _Take(ctx->buffer);
+                        old_size = ctx->alloc_buffer;
+                        _Set(buffer, buffer_size, md_rebound_chars(_Take(ctx->buffer), old_size), old_size);
                         if(buffer == NULL) {
                             ret = -1;
                             goto abort;
@@ -5154,7 +5178,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_S
                         if(is_valid)
                             ret = md_enter_leave_span_a(ctx, is_enter,
                                         MD_SPAN_A, buffer, dest_size + 7, true, NULL, 0);
-                        _Set(ctx->buffer, ctx->alloc_buffer, _Take(buffer), ctx->alloc_buffer);
+                        _Set(ctx->buffer, ctx->alloc_buffer, buffer, old_size);
                         if(ret != 0)
                             goto abort;
                         mark = &MARKS[mark_i];
@@ -5886,14 +5910,17 @@ md_process_all_blocks(MD_CTX* ctx)
 {
     /* Processing changes ctx while it reads the lines, so move the block
      * bytes out of ctx meanwhile. */
-    char* _Owned _Nullable bytes = _Take(ctx->block_bytes);
+    int old_alloc = ctx->alloc_block_bytes;
+    int alloc = 0;
+    char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
+    _Set(bytes, alloc, md_rebound_chars(_Take(ctx->block_bytes), old_alloc), old_alloc);
     int ret;
 
     if(bytes == NULL)
         return 0;
     ret = md_process_blocks(ctx, bytes);
     free(_Take(ctx->block_bytes));
-    _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, ctx->alloc_block_bytes);
+    _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, old_alloc);
     return ret;
 }
 
@@ -6038,12 +6065,15 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
     /* The definitions go to tables in ctx, so the lines must not be borrowed
      * from it meanwhile: move the block bytes out for the scan. */
     {
-        char* _Owned _Nullable bytes = _Take(ctx->block_bytes);
+        int old_alloc = ctx->alloc_block_bytes;
+        int alloc = 0;
+        char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
+        _Set(bytes, alloc, md_rebound_chars(_Take(ctx->block_bytes), old_alloc), old_alloc);
         if(bytes == NULL)
             return -1;
         n = md_scan_ref_defs(ctx, md_lines_at(bytes, ctx->current_block, n_lines), n_lines);
         free(_Take(ctx->block_bytes));
-        _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, ctx->alloc_block_bytes);
+        _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, old_alloc);
     }
     if(n < 0)
         return -1;
@@ -7534,7 +7564,9 @@ abort:
 static int
 md_process_footnote_defs(MD_CTX* ctx)
 {
-    MD_LINE* _Owned _Nullable lines = NULL;
+    SZ old_alloc = 0;
+    unsigned alloc_lines = 0;
+    MD_LINE* _Owned _Nullable __counted_by_or_null(alloc_lines) lines = NULL;
     unsigned i;
     int ret = 0;
 
@@ -7563,7 +7595,8 @@ md_process_footnote_defs(MD_CTX* ctx)
 
     /* Processing changes ctx while it reads the lines, so move the footnote
      * lines out of ctx meanwhile. */
-    lines = _Take(ctx->footnote_lines);
+    old_alloc = ctx->alloc_footnote_lines;
+    _Set(lines, alloc_lines, md_rebound_lines(_Take(ctx->footnote_lines), old_alloc), old_alloc);
     if(lines == NULL) {
         ret = -1;
         goto abort;
@@ -7585,7 +7618,7 @@ abort:
     if(lines != NULL)
     {
         free(_Take(ctx->footnote_lines));
-        _Set(ctx->footnote_lines, ctx->alloc_footnote_lines, _Take(lines), ctx->alloc_footnote_lines);
+        _Set(ctx->footnote_lines, ctx->alloc_footnote_lines, lines, old_alloc);
     }
     free(_Take(ctx->footnote_order));
     return ret;

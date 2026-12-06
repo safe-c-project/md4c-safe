@@ -277,14 +277,14 @@ static const MD_TEXTTYPE* __counted_by(m - 1)
 attribute_types(const MD_ATTRIBUTE* attr, MD_SIZE m)
 {
     /* m - 1 substrings, one type each. */
-    __unsafe { return __unsafe_forge_bidi_indexable(const MD_TEXTTYPE*, attr->substr_types, m - 1); }
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_TEXTTYPE*, attr->substr_types, (m - 1) * sizeof(MD_TEXTTYPE)); }
 }
 
 static const MD_OFFSET* __counted_by(m)
 attribute_offsets(const MD_ATTRIBUTE* attr, MD_SIZE m)
 {
     /* m - 1 substrings plus the terminating offset. */
-    __unsafe { return __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, m); }
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, m * sizeof(MD_OFFSET)); }
 }
 
 /* The text of an attribute: size characters, or null. */
