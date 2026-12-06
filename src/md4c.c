@@ -32,6 +32,8 @@
 #include <string.h>
 
 #include "md4c.h"
+#include "safec.h"
+#include "md4c-scan.h"
 
 
 /*****************************
@@ -79,6 +81,10 @@
             } while(0)
 
     #define MD_UNREACHABLE()        MD_ASSERT(1 == 0)
+#elif defined __SAFE_C__
+    /* Safe C checks what these would assume, and refuses the builtins. */
+    #define MD_ASSERT(cond)         do {} while(0)
+    #define MD_UNREACHABLE()        abort()
 #else
     #ifdef __GNUC__
         #define MD_ASSERT(cond)     do { if(!(cond)) __builtin_unreachable(); } while(0)
@@ -127,42 +133,47 @@
 typedef struct MD_MARK_tag MD_MARK;
 typedef struct MD_BLOCK_tag MD_BLOCK;
 typedef struct MD_CONTAINER_tag MD_CONTAINER;
-typedef struct MD_REF_DEF_tag MD_REF_DEF;
-typedef struct MD_FOOTNOTE_DEF_tag MD_FOOTNOTE_DEF;
-
-/* Forward declaration; full definition is below with MD_LINE_tag. */
 typedef struct MD_LINE_tag MD_LINE;
 
-typedef struct MD_LABEL_HASH_ENTRY_tag MD_LABEL_HASH_ENTRY;
-struct MD_LABEL_HASH_ENTRY_tag {
-    const CHAR* label;
+typedef struct MD_LABEL_DEF_tag MD_LABEL_DEF;
+/* A link reference definition or a footnote definition. Strings are slices
+ * of the input text, or of ctx->pool when *_in_pool. */
+struct MD_LABEL_DEF_tag {
+    OFF label_off;
     SZ label_size;
     unsigned hash;
+    unsigned char label_in_pool;
+
+    /* Link reference definitions. */
+    unsigned char title_in_pool;
+    OFF title_off;
+    SZ title_size;
+    OFF dest_beg;
+    OFF dest_end;
+
+    /* Footnote definitions. */
+    unsigned index;             /* 0 = unreferenced; 1-based order of first reference */
+    unsigned ref_count;         /* Number of references to this footnote. */
+    SZ content_lines_off;       /* Index of the first line in ctx->footnote_lines[]. */
+    SZ n_content_lines;
 };
+typedef MD_LABEL_DEF MD_REF_DEF;
+typedef MD_LABEL_DEF MD_FOOTNOTE_DEF;
 
 typedef struct MD_LABEL_HASH_TABLE_tag MD_LABEL_HASH_TABLE;
 struct MD_LABEL_HASH_TABLE_tag {
-    /* Flat array of all records. */
-    union {
-        void* defs;
-        MD_REF_DEF* ref_defs;
-        MD_FOOTNOTE_DEF* footnote_defs;
-    };
-    unsigned def_size;
+    MD_LABEL_DEF* _Owned _Nullable __counted_by_or_null(alloc_defs) defs;
     unsigned n_defs;
     unsigned alloc_defs;
 
-    /* The hashtable itself, where the actual entries are pointers into the
-     * array defs[] above. */
-    void** buckets;
+    /* Built after all definitions are known: see md_build_label_hashtable(). */
+    unsigned* _Owned _Nullable __counted_by_or_null(n_bucket_begs) bucket_begs;
+    unsigned n_bucket_begs;
+    unsigned* _Owned _Nullable __counted_by_or_null(n_bucket_items) bucket_items;
+    unsigned n_bucket_items;
     unsigned n_buckets;
 };
 
-
-/* During analyzes of inline marks, we need to manage stacks of unresolved
- * openers of the given type.
- * The stack connects the marks via MD_MARK::next;
- */
 typedef struct MD_MARKSTACK_tag MD_MARKSTACK;
 struct MD_MARKSTACK_tag {
     int top;        /* -1 if empty. */
@@ -172,17 +183,19 @@ struct MD_MARKSTACK_tag {
 typedef struct MD_CTX_tag MD_CTX;
 struct MD_CTX_tag {
     /* Immutable stuff (parameters of md_parse()). */
-    const CHAR* text;
+    /* _Static: MD_CTX lives on md_parse()'s stack and never escapes it, while
+     * the caller keeps the text alive for the whole md_parse() call. */
+    const CHAR* _Static __counted_by(size) text;
     SZ size;
     MD_PARSER parser;
-    void* userdata;
+    void* _Static _Nullable userdata;
 
     /* For optimized scan for new line. */
     OFF cr_horizon;
     OFF lf_horizon;
 
     /* Helper temporary growing buffer. */
-    CHAR* buffer;
+    CHAR* _Owned _Nullable __sized_by_or_null(alloc_buffer) buffer;
     unsigned alloc_buffer;
 
     /* Reference definitions. */
@@ -192,13 +205,14 @@ struct MD_CTX_tag {
     /* Footnote definitions. */
     MD_LABEL_HASH_TABLE footnote_hashtable;
     unsigned next_footnote_index;   /* 1-based counter for sequential numbering */
-    MD_FOOTNOTE_DEF** footnote_order;
+    unsigned* _Owned _Nullable __counted_by_or_null(n_footnote_order) footnote_order;
+    unsigned n_footnote_order;
 
     /* Stack of inline/span markers.
      * This is only used for parsing a single block contents but by storing it
      * here we may reuse the stack for subsequent blocks; i.e. we have fewer
      * (re)allocations. */
-    MD_MARK* marks;
+    MD_MARK* _Owned _Nullable __counted_by_or_null(alloc_marks) marks;
     int n_marks;
     int alloc_marks;
 
@@ -210,31 +224,60 @@ struct MD_CTX_tag {
 
     /* For resolving of inline spans. */
     MD_MARKSTACK opener_stacks[20];
-#define ASTERISK_OPENERS_oo_mod3_0      (ctx->opener_stacks[0])     /* Opener-only */
+#define ASTERISK_OPENERS_oo_mod3_0      (ctx->opener_stacks[0])
+#define ASTERISK_OPENERS_oo_mod3_0_IDX 0     /* Opener-only */
 #define ASTERISK_OPENERS_oo_mod3_1      (ctx->opener_stacks[1])
+#define ASTERISK_OPENERS_oo_mod3_1_IDX 1
 #define ASTERISK_OPENERS_oo_mod3_2      (ctx->opener_stacks[2])
-#define ASTERISK_OPENERS_oc_mod3_0      (ctx->opener_stacks[3])     /* Both opener and closer candidate */
+#define ASTERISK_OPENERS_oo_mod3_2_IDX 2
+#define ASTERISK_OPENERS_oc_mod3_0      (ctx->opener_stacks[3])
+#define ASTERISK_OPENERS_oc_mod3_0_IDX 3     /* Both opener and closer candidate */
 #define ASTERISK_OPENERS_oc_mod3_1      (ctx->opener_stacks[4])
+#define ASTERISK_OPENERS_oc_mod3_1_IDX 4
 #define ASTERISK_OPENERS_oc_mod3_2      (ctx->opener_stacks[5])
-#define UNDERSCORE_OPENERS_oo_mod3_0    (ctx->opener_stacks[6])     /* Opener-only */
+#define ASTERISK_OPENERS_oc_mod3_2_IDX 5
+#define UNDERSCORE_OPENERS_oo_mod3_0    (ctx->opener_stacks[6])
+#define UNDERSCORE_OPENERS_oo_mod3_0_IDX 6     /* Opener-only */
 #define UNDERSCORE_OPENERS_oo_mod3_1    (ctx->opener_stacks[7])
+#define UNDERSCORE_OPENERS_oo_mod3_1_IDX 7
 #define UNDERSCORE_OPENERS_oo_mod3_2    (ctx->opener_stacks[8])
-#define UNDERSCORE_OPENERS_oc_mod3_0    (ctx->opener_stacks[9])     /* Both opener and closer candidate */
+#define UNDERSCORE_OPENERS_oo_mod3_2_IDX 8
+#define UNDERSCORE_OPENERS_oc_mod3_0    (ctx->opener_stacks[9])
+#define UNDERSCORE_OPENERS_oc_mod3_0_IDX 9     /* Both opener and closer candidate */
 #define UNDERSCORE_OPENERS_oc_mod3_1    (ctx->opener_stacks[10])
+#define UNDERSCORE_OPENERS_oc_mod3_1_IDX 10
 #define UNDERSCORE_OPENERS_oc_mod3_2    (ctx->opener_stacks[11])
+#define UNDERSCORE_OPENERS_oc_mod3_2_IDX 11
 #define TILDE_OPENERS_1                 (ctx->opener_stacks[12])
+#define TILDE_OPENERS_1_IDX 12
 #define TILDE_OPENERS_2                 (ctx->opener_stacks[13])
+#define TILDE_OPENERS_2_IDX 13
 #define BRACKET_OPENERS                 (ctx->opener_stacks[14])
+#define BRACKET_OPENERS_IDX 14
 #define DOLLAR_OPENERS                  (ctx->opener_stacks[15])
+#define DOLLAR_OPENERS_IDX 15
 #define PIPE_OPENERS                    (ctx->opener_stacks[16])
+#define PIPE_OPENERS_IDX 16
 #define CARET_OPENERS                   (ctx->opener_stacks[17])
+#define CARET_OPENERS_IDX 17
 #define EQUAL_OPENERS                   (ctx->opener_stacks[18])
+#define EQUAL_OPENERS_IDX 18
 #define PLUS_OPENERS                    (ctx->opener_stacks[19])
+#define PLUS_OPENERS_IDX 19
 
     /* Stack of dummies which need to call free() for pointers stored in them.
      * These are constructed during inline parsing and freed after all the block
      * is processed (i.e. all callbacks referring those strings are called). */
-    MD_MARKSTACK ptr_stack;
+    /* Strings built from several lines (multi-line labels and titles), so
+     * that a link title is an offset, never a pointer to free. */
+    CHAR* _Owned _Nullable __counted_by_or_null(alloc_pool) pool;
+    SZ n_pool;
+    SZ alloc_pool;
+
+    /* Content lines of all footnote definitions. */
+    MD_LINE* _Owned _Nullable __counted_by_or_null(alloc_footnote_lines) footnote_lines;
+    SZ n_footnote_lines;
+    SZ alloc_footnote_lines;
 
     /* For resolving table rows. */
     int n_table_cell_boundaries;
@@ -261,8 +304,8 @@ struct MD_CTX_tag {
      *   -- For MD_BLOCK_HTML and MD_BLOCK_CODE, MD_VERBATIMLINE(s) are used
      *      instead of MD_LINE(s).
      */
-    void* block_bytes;
-    MD_BLOCK* current_block;
+    char* _Owned _Nullable __counted_by_or_null(alloc_block_bytes) block_bytes;
+    int current_block;  /* Byte offset in block_bytes, or -1. */
     int n_block_bytes;
     int alloc_block_bytes;
 
@@ -271,7 +314,7 @@ struct MD_CTX_tag {
     unsigned n_blank_lines;
 
     /* For container block analysis. */
-    MD_CONTAINER* containers;
+    MD_CONTAINER* _Owned _Nullable __counted_by_or_null(alloc_containers) containers;
     int n_containers;
     int alloc_containers;
 
@@ -384,9 +427,22 @@ struct MD_VERBATIMLINE_tag {
 #endif
 
 
+/* Offset of the first ch in str, or n if none. */
+__unsafe static inline SZ
+md_find_char(const CHAR* __counted_by(n) str, SZ n, CHAR ch)
+{
+    const void* _Nullable __single p = md_memchr(str, ch, n);
+    SZ off = n;
+
+    /* memchr() returns a pointer into str or NULL. */
+    if(p != NULL)
+        off = (SZ) ((const CHAR*) p - str);
+    return off;
+}
+
 /* Case insensitive check of string equality. */
 static inline int
-md_ascii_case_eq(const CHAR* s1, const CHAR* s2, SZ n)
+md_ascii_case_eq(const CHAR* __counted_by(n) s1, const CHAR* __counted_by(n) s2, SZ n)
 {
     OFF i;
     for(i = 0; i < n; i++) {
@@ -404,13 +460,13 @@ md_ascii_case_eq(const CHAR* s1, const CHAR* s2, SZ n)
 }
 
 static inline int
-md_ascii_eq(const CHAR* s1, const CHAR* s2, SZ n)
+md_ascii_eq(const CHAR* __counted_by(n) s1, const CHAR* __counted_by(n) s2, SZ n)
 {
     return memcmp(s1, s2, n * sizeof(CHAR)) == 0;
 }
 
 static int
-md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ size)
+md_text_with_null_replacement(const MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* __counted_by(size) str, SZ size)
 {
     OFF off = 0;
     int ret = 0;
@@ -451,25 +507,23 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 #define MD_TEMP_BUFFER(sz)                                                  \
     do {                                                                    \
         if((sz) > ctx->alloc_buffer) {                                      \
-            CHAR* new_buffer;                                               \
             SZ new_size = ((sz) + (sz) / 2 + 128) & ~127;                   \
-                                                                            \
-            new_buffer = realloc(ctx->buffer, new_size);                    \
+            CHAR* _Owned _Nullable new_buffer =                             \
+                        realloc(_Take(ctx->buffer), new_size);              \
             if(new_buffer == NULL) {                                        \
                 MD_LOG("realloc() failed.");                                \
                 ret = -1;                                                   \
                 goto abort;                                                 \
             }                                                               \
                                                                             \
-            ctx->buffer = new_buffer;                                       \
-            ctx->alloc_buffer = new_size;                                   \
+            _Set(ctx->buffer, ctx->alloc_buffer, new_buffer, new_size);     \
         }                                                                   \
     } while(0)
 
 
 #define MD_ENTER_BLOCK(type, arg)                                           \
     do {                                                                    \
-        ret = ctx->parser.enter_block((type), (arg), ctx->userdata);        \
+        ret = ctx->parser.enter_block((type), (arg), ctx->userdata);           \
         if(ret != 0) {                                                      \
             MD_LOG("Aborted from enter_block() callback.");                 \
             goto abort;                                                     \
@@ -478,7 +532,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 
 #define MD_LEAVE_BLOCK(type, arg)                                           \
     do {                                                                    \
-        ret = ctx->parser.leave_block((type), (arg), ctx->userdata);        \
+        ret = ctx->parser.leave_block((type), (arg), ctx->userdata);           \
         if(ret != 0) {                                                      \
             MD_LOG("Aborted from leave_block() callback.");                 \
             goto abort;                                                     \
@@ -487,7 +541,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 
 #define MD_ENTER_SPAN(type, arg)                                            \
     do {                                                                    \
-        ret = ctx->parser.enter_span((type), (arg), ctx->userdata);         \
+        ret = ctx->parser.enter_span((type), (arg), ctx->userdata);           \
         if(ret != 0) {                                                      \
             MD_LOG("Aborted from enter_span() callback.");                  \
             goto abort;                                                     \
@@ -496,7 +550,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 
 #define MD_LEAVE_SPAN(type, arg)                                            \
     do {                                                                    \
-        ret = ctx->parser.leave_span((type), (arg), ctx->userdata);         \
+        ret = ctx->parser.leave_span((type), (arg), ctx->userdata);           \
         if(ret != 0) {                                                      \
             MD_LOG("Aborted from leave_span() callback.");                  \
             goto abort;                                                     \
@@ -528,8 +582,8 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 
 /* If the offset falls into a gap between line, we return the following
  * line. */
-static const MD_LINE*
-md_lookup_line(OFF off, const MD_LINE* lines, MD_SIZE n_lines, MD_SIZE* p_line_index)
+static const MD_LINE* __bidi_indexable
+md_lookup_line(OFF off, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, MD_SIZE* _Nullable p_line_index)
 {
     MD_SIZE lo, hi;
     MD_SIZE pivot;
@@ -557,7 +611,8 @@ md_lookup_line(OFF off, const MD_LINE* lines, MD_SIZE n_lines, MD_SIZE* p_line_i
         }
     }
 
-    return NULL;
+    /* Callers look up an offset within the lines. */
+    abort();
 }
 
 
@@ -580,7 +635,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
      * Returns index of the found record in the map (in the case of ranges,
      * the minimal value is used); or -1 on failure. */
     static int
-    md_unicode_bsearch__(unsigned codepoint, const unsigned* map, size_t map_size)
+    md_unicode_bsearch__(unsigned codepoint, const unsigned* __counted_by(map_size) map, size_t map_size)
     {
         int beg, end;
         int pivot_beg, pivot_end;
@@ -805,16 +860,6 @@ struct MD_UNICODE_FOLD_INFO_tag {
         };
 #undef R
 #undef S
-        static const struct {
-            const unsigned* map;
-            const unsigned* data;
-            size_t map_size;
-            unsigned n_codepoints;
-        } FOLD_MAP_LIST[] = {
-            { FOLD_MAP_1, FOLD_MAP_1_DATA, SIZEOF_ARRAY(FOLD_MAP_1), 1 },
-            { FOLD_MAP_2, FOLD_MAP_2_DATA, SIZEOF_ARRAY(FOLD_MAP_2), 2 },
-            { FOLD_MAP_3, FOLD_MAP_3_DATA, SIZEOF_ARRAY(FOLD_MAP_3), 3 }
-        };
 
         int i;
 
@@ -828,20 +873,30 @@ struct MD_UNICODE_FOLD_INFO_tag {
         }
 
         /* Try to locate the codepoint in any of the maps. */
-        for(i = 0; i < (int) SIZEOF_ARRAY(FOLD_MAP_LIST); i++) {
+        /* A switch, not a table of the maps: Safe C's ownership check (on
+         * ClangIR) cannot yet read a static table of addresses. */
+        for(i = 0; i < 3; i++) {
+            const unsigned* map;
+            const unsigned* data;
+            size_t map_size;
+            unsigned n_codepoints;
             int index;
 
-            index = md_unicode_bsearch__(codepoint, FOLD_MAP_LIST[i].map, FOLD_MAP_LIST[i].map_size);
+            switch(i) {
+                case 0:  map = FOLD_MAP_1; map_size = SIZEOF_ARRAY(FOLD_MAP_1); data = FOLD_MAP_1_DATA; n_codepoints = 1; break;
+                case 1:  map = FOLD_MAP_2; map_size = SIZEOF_ARRAY(FOLD_MAP_2); data = FOLD_MAP_2_DATA; n_codepoints = 2; break;
+                default: map = FOLD_MAP_3; map_size = SIZEOF_ARRAY(FOLD_MAP_3); data = FOLD_MAP_3_DATA; n_codepoints = 3; break;
+            }
+
+            index = md_unicode_bsearch__(codepoint, map, map_size);
             if(index >= 0) {
                 /* Found the mapping. */
-                unsigned n_codepoints = FOLD_MAP_LIST[i].n_codepoints;
-                const unsigned* map = FOLD_MAP_LIST[i].map;
-                const unsigned* codepoints = FOLD_MAP_LIST[i].data + (index * n_codepoints);
+                const unsigned* codepoints = data + (index * n_codepoints);
 
                 memcpy(info->codepoints, codepoints, sizeof(unsigned) * n_codepoints);
                 info->n_codepoints = n_codepoints;
 
-                if(FOLD_MAP_LIST[i].map[index] != codepoint) {
+                if(map[index] != codepoint) {
                     /* The found mapping maps whole range of codepoints,
                      * i.e. we have to offset info->codepoints[0] accordingly. */
                     if((map[index] & 0x00ffffff)+1 == codepoints[0]) {
@@ -903,7 +958,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     #define ISUNICODEPUNCTBEFORE(off)       md_is_unicode_punct__(md_decode_utf16le_before__(ctx, off))
 
     static inline int
-    md_decode_unicode(const CHAR* str, OFF off, SZ str_size, SZ* p_char_size)
+    md_decode_unicode(const CHAR* __counted_by(str_size) str, OFF off, SZ str_size, SZ* p_char_size)
     {
         return md_decode_utf16le__(str+off, str_size-off, p_char_size);
     }
@@ -915,7 +970,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     #define IS_UTF8_TAIL(byte)      (((unsigned char)(byte) & 0xc0) == 0x80)
 
     static unsigned
-    md_decode_utf8__(const CHAR* str, SZ str_size, SZ* p_size)
+    md_decode_utf8__(const CHAR* __counted_by(str_size) str, SZ str_size, SZ* _Nullable p_size)
     {
         if(!IS_UTF8_LEAD1(str[0])) {
             if(IS_UTF8_LEAD2(str[0])) {
@@ -954,7 +1009,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     }
 
     static unsigned
-    md_decode_utf8_before__(MD_CTX* ctx, OFF off)
+    md_decode_utf8_before__(const MD_CTX* ctx, OFF off)
     {
         if(!IS_UTF8_LEAD1(CH(off-1))) {
             if(off > 1 && IS_UTF8_LEAD2(CH(off-2)) && IS_UTF8_TAIL(CH(off-1)))
@@ -984,7 +1039,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     #define ISUNICODEPUNCTBEFORE(off)       md_is_unicode_punct__(md_decode_utf8_before__(ctx, off))
 
     static inline unsigned
-    md_decode_unicode(const CHAR* str, OFF off, SZ str_size, SZ* p_char_size)
+    md_decode_unicode(const CHAR* __counted_by(str_size) str, OFF off, SZ str_size, SZ* p_char_size)
     {
         return md_decode_utf8__(str+off, str_size-off, p_char_size);
     }
@@ -1006,7 +1061,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     }
 
     static inline unsigned
-    md_decode_unicode(const CHAR* str, OFF off, SZ str_size, SZ* p_size)
+    md_decode_unicode(const CHAR* __counted_by(str_size) str, OFF off, SZ str_size, SZ* p_size)
     {
         MD_UNUSED(str_size);
         *p_size = 1;
@@ -1027,8 +1082,8 @@ struct MD_UNICODE_FOLD_INFO_tag {
  * what the caller should allocate.)
  */
 static void
-md_merge_lines(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_lines,
-               CHAR line_break_replacement_char, CHAR* buffer, SZ* p_size)
+md_merge_lines(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
+               CHAR line_break_replacement_char, CHAR* __bidi_indexable buffer, SZ* p_size)
 {
     CHAR* ptr = buffer;
     int line_index = 0;
@@ -1061,29 +1116,9 @@ md_merge_lines(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_li
     }
 }
 
-/* Wrapper of md_merge_lines() which allocates new buffer for the output string.
- */
-static int
-md_merge_lines_alloc(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_lines,
-                    CHAR line_break_replacement_char, CHAR** p_str, SZ* p_size)
-{
-    CHAR* buffer;
-
-    buffer = (CHAR*) malloc(sizeof(CHAR) * (end - beg));
-    if(buffer == NULL) {
-        MD_LOG("malloc() failed.");
-        return -1;
-    }
-
-    md_merge_lines(ctx, beg, end, lines, n_lines,
-                line_break_replacement_char, buffer, p_size);
-
-    *p_str = buffer;
-    return 0;
-}
 
 static OFF
-md_skip_unicode_whitespace(const CHAR* label, OFF off, SZ size)
+md_skip_unicode_whitespace(const CHAR* __counted_by(size) label, OFF off, SZ size)
 {
     SZ char_size;
     unsigned codepoint;
@@ -1111,11 +1146,11 @@ md_skip_unicode_whitespace(const CHAR* label, OFF off, SZ size)
  * by n_lines == 0.
  */
 static int
-md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_tag(MD_CTX* ctx, const MD_LINE* _Nullable __counted_by_or_null(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     int attr_state;
     OFF off = beg;
-    OFF line_end = (n_lines > 0) ? lines[0].end : ctx->size;
+    OFF line_end = (n_lines > 0  &&  lines != NULL) ? lines[0].end : ctx->size;
     MD_SIZE line_index = 0;
 
     MD_ASSERT(CH(beg) == _T('<'));
@@ -1206,7 +1241,7 @@ md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
             return false;
 
         line_index++;
-        if(line_index >= n_lines)
+        if(line_index >= n_lines  ||  lines == NULL)
             return false;
 
         off = lines[line_index].beg;
@@ -1228,8 +1263,8 @@ done:
 }
 
 static int
-md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
-                        const MD_LINE* lines, MD_SIZE n_lines,
+md_scan_for_html_closer(const MD_CTX* ctx, const MD_CHAR* __counted_by(len) str, MD_SIZE len,
+                        const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                         OFF beg, OFF max_end, OFF* p_end,
                         OFF* p_scan_horizon)
 {
@@ -1264,7 +1299,7 @@ md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
 }
 
 static int
-md_is_html_comment(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_comment(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
 
@@ -1284,7 +1319,7 @@ md_is_html_comment(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, 
 }
 
 static int
-md_is_html_processing_instruction(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_processing_instruction(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
 
@@ -1299,7 +1334,7 @@ md_is_html_processing_instruction(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_l
 }
 
 static int
-md_is_html_declaration(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_declaration(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
 
@@ -1321,7 +1356,7 @@ md_is_html_declaration(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF b
 }
 
 static int
-md_is_html_cdata(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_cdata(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     static const CHAR open_str[] = _T("<![CDATA[");
     static const SZ open_size = SIZEOF_ARRAY(open_str) - 1;
@@ -1330,7 +1365,7 @@ md_is_html_cdata(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OF
 
     if(off + open_size >= lines[0].end)
         return false;
-    if(memcmp(STR(off), open_str, open_size * sizeof(CHAR)) != 0)
+    if(!md_ascii_eq(STR(off), open_str, open_size))
         return false;
     off += open_size;
 
@@ -1339,7 +1374,7 @@ md_is_html_cdata(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OF
 }
 
 static int
-md_is_html_any(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
+md_is_html_any(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
     MD_ASSERT(CH(beg) == _T('<'));
     return (md_is_html_tag(ctx, lines, n_lines, beg, max_end, p_end)  ||
@@ -1355,7 +1390,7 @@ md_is_html_any(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
  ****************************/
 
 static int
-md_is_hex_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
+md_is_hex_entity_contents(const MD_CTX* ctx, const CHAR* __counted_by(max_end) text, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
     MD_UNUSED(ctx);
@@ -1372,7 +1407,7 @@ md_is_hex_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, O
 }
 
 static int
-md_is_dec_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
+md_is_dec_entity_contents(const MD_CTX* ctx, const CHAR* __counted_by(max_end) text, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
     MD_UNUSED(ctx);
@@ -1389,7 +1424,7 @@ md_is_dec_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, O
 }
 
 static int
-md_is_named_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
+md_is_named_entity_contents(const MD_CTX* ctx, const CHAR* __counted_by(max_end) text, OFF beg, OFF max_end, OFF* p_end)
 {
     OFF off = beg;
     MD_UNUSED(ctx);
@@ -1411,7 +1446,7 @@ md_is_named_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end,
 }
 
 static int
-md_is_entity_str(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
+md_is_entity_str(const MD_CTX* ctx, const CHAR* __counted_by(max_end) text, OFF beg, OFF max_end, OFF* p_end)
 {
     int is_contents;
     OFF off = beg;
@@ -1435,7 +1470,7 @@ md_is_entity_str(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end
 }
 
 static inline int
-md_is_entity(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
+md_is_entity(const MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 {
     return md_is_entity_str(ctx, ctx->text, beg, max_end, p_end);
 }
@@ -1447,11 +1482,13 @@ md_is_entity(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 
 typedef struct MD_ATTRIBUTE_BUILD_tag MD_ATTRIBUTE_BUILD;
 struct MD_ATTRIBUTE_BUILD_tag {
-    CHAR* text;
-    MD_TEXTTYPE* substr_types;
-    OFF* substr_offsets;
+    CHAR* _Owned _Nullable __counted_by_or_null(text_size) text;
+    SZ text_size;
+    MD_TEXTTYPE* _Owned _Nullable __counted_by_or_null(substr_alloc) substr_types;
+    OFF* _Owned _Nullable __counted_by_or_null(substr_offsets_alloc) substr_offsets;
     SZ substr_count;
     SZ substr_alloc;
+    SZ substr_offsets_alloc;    /* substr_alloc + 1 */
     MD_TEXTTYPE trivial_types[1];
     OFF trivial_offsets[2];
 };
@@ -1460,137 +1497,141 @@ struct MD_ATTRIBUTE_BUILD_tag {
 #define MD_BUILD_ATTR_NO_ESCAPES    0x0001
 
 static int
-md_build_attr_append_substr(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
+md_build_attr_append_substr(const MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
                             MD_TEXTTYPE type, OFF off)
 {
     if(build->substr_count >= build->substr_alloc) {
-        MD_TEXTTYPE* new_substr_types;
-        OFF* new_substr_offsets;
         SZ new_alloc = (build->substr_alloc > 0
                 ? build->substr_alloc + build->substr_alloc / 2
                 : 8);
+        MD_TEXTTYPE* _Owned _Nullable new_substr_types =
+                    realloc(_Take(build->substr_types), new_alloc * sizeof(MD_TEXTTYPE));
+        OFF* _Owned _Nullable new_substr_offsets;
 
-        new_substr_types = (MD_TEXTTYPE*) realloc(build->substr_types,
-                                    new_alloc * sizeof(MD_TEXTTYPE));
         if(new_substr_types == NULL) {
             MD_LOG("realloc() failed.");
             return -1;
         }
-        build->substr_types = new_substr_types;
+        _Set(build->substr_types, build->substr_alloc, new_substr_types, new_alloc);
 
         /* Note +1 to reserve space for final offset (== raw_size). */
-        new_substr_offsets = (OFF*) realloc(build->substr_offsets,
-                                    (new_alloc+1) * sizeof(OFF));
+        new_substr_offsets = realloc(_Take(build->substr_offsets), (new_alloc+1) * sizeof(OFF));
         if(new_substr_offsets == NULL) {
             MD_LOG("realloc() failed.");
             return -1;
         }
-        build->substr_offsets = new_substr_offsets;
-        build->substr_alloc = new_alloc;
+        _Set(build->substr_offsets, build->substr_offsets_alloc, new_substr_offsets, new_alloc+1);
     }
 
+    if(build->substr_types == NULL  ||  build->substr_offsets == NULL)
+        return -1;
     build->substr_types[build->substr_count] = type;
     build->substr_offsets[build->substr_count] = off;
     build->substr_count++;
     return 0;
 }
 
-static void
-md_free_attribute(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build)
+static inline void
+md_free_attribute(const MD_CTX* ctx, MD_ATTRIBUTE_BUILD* _Empties build)
 {
     MD_UNUSED(ctx);
-
-    /* A trivial build aliases caller-owned storage and must not be freed.
-     * Every other build owns all three pointers from the moment
-     * md_build_attribute() leaves the trivial branch, even if a growth
-     * realloc later failed while substr_alloc was still 0. Clearing them
-     * keeps this idempotent, which matters because md_build_attribute()
-     * frees on its own abort path before the caller frees again. */
-    if(build->substr_types != build->trivial_types) {
-        free(build->text);
-        free(build->substr_types);
-        free(build->substr_offsets);
-        build->text = NULL;
-        build->substr_types = NULL;
-        build->substr_offsets = NULL;
-        build->substr_alloc = 0;
-        build->substr_count = 0;
-    }
+    /* Most builds are trivial (nothing allocated); skipping free(NULL) here
+     * is measurable, every leaf block and link frees several builds. */
+    if(build->text != NULL)
+        free(_Take(build->text));
+    if(build->substr_types != NULL)
+        free(_Take(build->substr_types));
+    if(build->substr_offsets != NULL)
+        free(_Take(build->substr_offsets));
+    _Set(build->text, build->text_size, NULL, 0);
+    _Set(build->substr_types, build->substr_alloc, NULL, 0);
+    _Set(build->substr_offsets, build->substr_offsets_alloc, NULL, 0);
+    build->substr_count = 0;
 }
 
 static int
-md_build_attribute(MD_CTX* ctx, const CHAR* raw_text, SZ raw_size,
+md_build_attribute(const MD_CTX* ctx, const CHAR* _Nullable __counted_by_or_null(raw_size) raw_text, SZ raw_size,
                    unsigned flags, MD_ATTRIBUTE* attr, MD_ATTRIBUTE_BUILD* build)
 {
     OFF raw_off, off;
     int is_trivial;
     int ret = 0;
+    CHAR* _Owned _Nullable text;
 
-    memset(build, 0, sizeof(MD_ATTRIBUTE_BUILD));
+    md_free_attribute(ctx, build);
 
     /* If there is no backslash and no ampersand, build trivial attribute
      * without any malloc(). */
     is_trivial = true;
-    for(raw_off = 0; raw_off < raw_size; raw_off++) {
-        if(ISANYOF3_(raw_text[raw_off], _T('\\'), _T('&'), _T('\0'))) {
-            is_trivial = false;
-            break;
+    if(raw_text != NULL) {
+        for(raw_off = 0; raw_off < raw_size; raw_off++) {
+            if(ISANYOF3_(raw_text[raw_off], _T('\\'), _T('&'), _T('\0'))) {
+                is_trivial = false;
+                break;
+            }
         }
     }
 
-    if(is_trivial) {
-        build->text = (CHAR*) (raw_size ? raw_text : NULL);
-        build->substr_types = build->trivial_types;
-        build->substr_offsets = build->trivial_offsets;
+    if(is_trivial  ||  raw_text == NULL) {
         build->substr_count = 1;
-        build->substr_alloc = 0;
         build->trivial_types[0] = MD_TEXT_NORMAL;
         build->trivial_offsets[0] = 0;
         build->trivial_offsets[1] = raw_size;
-        off = raw_size;
-    } else {
-        build->text = (CHAR*) malloc(raw_size * sizeof(CHAR));
-        if(build->text == NULL) {
-            MD_LOG("malloc() failed.");
-            goto abort;
+        attr->text = (raw_size ? raw_text : NULL);
+        attr->size = raw_size;
+        attr->substr_types = build->trivial_types;
+        attr->substr_offsets = build->trivial_offsets;
+        return 0;
+    }
+
+    text = malloc(raw_size * sizeof(CHAR));
+    if(text == NULL) {
+        MD_LOG("malloc() failed.");
+        goto abort;
+    }
+    free(_Take(build->text));
+    _Set(build->text, build->text_size, text, raw_size);
+    if(build->text == NULL)
+        goto abort;
+
+    raw_off = 0;
+    off = 0;
+
+    while(raw_off < raw_size) {
+        if(raw_text[raw_off] == _T('\0')) {
+            MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_NULLCHAR, off));
+            build->text[off] = raw_text[raw_off];
+            off++;
+            raw_off++;
+            continue;
         }
 
-        raw_off = 0;
-        off = 0;
+        if(raw_text[raw_off] == _T('&')) {
+            OFF ent_end;
 
-        while(raw_off < raw_size) {
-            if(raw_text[raw_off] == _T('\0')) {
-                MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_NULLCHAR, off));
-                memcpy(build->text + off, raw_text + raw_off, sizeof(CHAR));
-                off++;
-                raw_off++;
+            if(md_is_entity_str(ctx, raw_text, raw_off, raw_size, &ent_end)) {
+                MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_ENTITY, off));
+                memcpy(build->text + off, raw_text + raw_off, (ent_end - raw_off) * sizeof(CHAR));
+                off += ent_end - raw_off;
+                raw_off = ent_end;
                 continue;
             }
-
-            if(raw_text[raw_off] == _T('&')) {
-                OFF ent_end;
-
-                if(md_is_entity_str(ctx, raw_text, raw_off, raw_size, &ent_end)) {
-                    MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_ENTITY, off));
-                    memcpy(build->text + off, raw_text + raw_off, (ent_end - raw_off) * sizeof(CHAR));
-                    off += ent_end - raw_off;
-                    raw_off = ent_end;
-                    continue;
-                }
-            }
-
-            if(build->substr_count == 0  ||  build->substr_types[build->substr_count-1] != MD_TEXT_NORMAL)
-                MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_NORMAL, off));
-
-            if(!(flags & MD_BUILD_ATTR_NO_ESCAPES)  &&
-               raw_text[raw_off] == _T('\\')  &&  raw_off+1 < raw_size  &&
-               (ISPUNCT_(raw_text[raw_off+1]) || ISNEWLINE_(raw_text[raw_off+1])))
-                raw_off++;
-
-            build->text[off++] = raw_text[raw_off++];
         }
-        build->substr_offsets[build->substr_count] = off;
+
+        if(build->substr_count == 0  ||  build->substr_types == NULL  ||
+           build->substr_types[build->substr_count-1] != MD_TEXT_NORMAL)
+            MD_CHECK(md_build_attr_append_substr(ctx, build, MD_TEXT_NORMAL, off));
+
+        if(!(flags & MD_BUILD_ATTR_NO_ESCAPES)  &&
+           raw_text[raw_off] == _T('\\')  &&  raw_off+1 < raw_size  &&
+           (ISPUNCT_(raw_text[raw_off+1]) || ISNEWLINE_(raw_text[raw_off+1])))
+            raw_off++;
+
+        build->text[off++] = raw_text[raw_off++];
     }
+    if(build->substr_types == NULL  ||  build->substr_offsets == NULL)
+        goto abort;
+    build->substr_offsets[build->substr_count] = off;
 
     attr->text = build->text;
     attr->size = off;
@@ -1612,15 +1653,16 @@ abort:
 #define MD_FNV1A_PRIME      16777619U
 
 static inline unsigned
-md_fnv1a(unsigned base, const void* data, size_t n)
+md_fnv1a(unsigned base, const unsigned* __counted_by(n) data, size_t n)
 {
-    const unsigned char* buf = (const unsigned char*) data;
     unsigned hash = base;
-    size_t i;
+    size_t i, k;
 
     for(i = 0; i < n; i++) {
-        hash ^= buf[i];
-        hash *= MD_FNV1A_PRIME;
+        for(k = 0; k < sizeof(unsigned); k++) {
+            hash ^= (data[i] >> (8 * k)) & 0xff;
+            hash *= MD_FNV1A_PRIME;
+        }
     }
 
     return hash;
@@ -1631,7 +1673,7 @@ md_fnv1a(unsigned base, const void* data, size_t n)
  * of two labels. */
 
 static unsigned
-md_label_hash(const CHAR* label, SZ size)
+md_label_hash(const CHAR* __counted_by(size) label, SZ size)
 {
     unsigned hash = MD_FNV1A_BASE;
     OFF off;
@@ -1647,13 +1689,13 @@ md_label_hash(const CHAR* label, SZ size)
 
         if(is_whitespace) {
             codepoint = ' ';
-            hash = md_fnv1a(hash, &codepoint, sizeof(unsigned));
+            hash = md_fnv1a(hash, &codepoint, 1);
             off = md_skip_unicode_whitespace(label, off, size);
         } else {
             MD_UNICODE_FOLD_INFO fold_info;
 
             md_get_unicode_fold_info(codepoint, &fold_info);
-            hash = md_fnv1a(hash, fold_info.codepoints, fold_info.n_codepoints * sizeof(unsigned));
+            hash = md_fnv1a(hash, fold_info.codepoints, fold_info.n_codepoints);
             off += char_size;
         }
     }
@@ -1662,7 +1704,7 @@ md_label_hash(const CHAR* label, SZ size)
 }
 
 static OFF
-md_label_cmp_load_fold_info(const CHAR* label, OFF off, SZ size,
+md_label_cmp_load_fold_info(const CHAR* __counted_by(size) label, OFF off, SZ size,
                             MD_UNICODE_FOLD_INFO* fold_info)
 {
     unsigned codepoint;
@@ -1691,7 +1733,7 @@ whitespace:
 }
 
 static int
-md_label_cmp(const CHAR* a_label, SZ a_size, const CHAR* b_label, SZ b_size)
+md_label_cmp(const CHAR* __counted_by(a_size) a_label, SZ a_size, const CHAR* __counted_by(b_size) b_label, SZ b_size)
 {
     OFF a_off;
     OFF b_off;
@@ -1727,266 +1769,250 @@ md_label_cmp(const CHAR* a_label, SZ a_size, const CHAR* b_label, SZ b_size)
     return 0;
 }
 
-typedef struct MD_LABEL_HASH_LIST_tag MD_LABEL_HASH_LIST;
-struct MD_LABEL_HASH_LIST_tag {
-    unsigned n_entries;
-    unsigned alloc_entries;
-    MD_LABEL_HASH_ENTRY* entries[];
-};
-
-static int
-md_label_hash_entry_cmp(const void* a, const void* b)
+/* Resolves a string stored as a slice of the input text or of ctx->pool. */
+static inline const CHAR* __counted_by(size)
+md_str(const MD_CTX* ctx, int in_pool, OFF off, SZ size)
 {
-    const MD_LABEL_HASH_ENTRY* a_entry = *(const MD_LABEL_HASH_ENTRY**)a;
-    const MD_LABEL_HASH_ENTRY* b_entry = *(const MD_LABEL_HASH_ENTRY**)b;
-
-    if(a_entry->hash < b_entry->hash)
-        return -1;
-    else if(a_entry->hash > b_entry->hash)
-        return +1;
-    else
-        return md_label_cmp(a_entry->label, a_entry->label_size,
-                    b_entry->label, b_entry->label_size);
+    if(in_pool) {
+        const CHAR* _Nullable pool = ctx->pool;
+        if(pool == NULL)
+            abort();
+        return pool + off;
+    }
+    return ctx->text + off;
 }
 
+#define md_def_label(ctx, def)  md_str((ctx), (def)->label_in_pool, (def)->label_off, (def)->label_size)
+
 static int
-md_label_hash_entry_cmp_for_sort(const void* a, const void* b)
+md_label_def_cmp(const MD_CTX* ctx, const MD_LABEL_DEF* a, const MD_LABEL_DEF* b)
 {
-    int cmp;
+    if(a->hash < b->hash)
+        return -1;
+    else if(a->hash > b->hash)
+        return +1;
+    else
+        return md_label_cmp(md_def_label(ctx, a), a->label_size,
+                    md_def_label(ctx, b), b->label_size);
+}
 
-    cmp = md_label_hash_entry_cmp(a, b);
-
-    /* Ensure stability of the sorting. */
-    if(cmp == 0) {
-        const MD_LABEL_HASH_ENTRY* a_entry = *(const MD_LABEL_HASH_ENTRY**)a;
-        const MD_LABEL_HASH_ENTRY* b_entry = *(const MD_LABEL_HASH_ENTRY**)b;
-
-        if(a_entry < b_entry)
-            cmp = -1;
-        else if(a_entry > b_entry)
-            cmp = +1;
-    }
-
+/* Orders a bucket's items by hash and label, and by index (definition order)
+ * among equal labels. */
+static int
+md_label_item_cmp(const MD_CTX* ctx, const MD_LABEL_DEF* __counted_by(n_defs) defs,
+                  unsigned n_defs, unsigned a, unsigned b)
+{
+    int cmp = md_label_def_cmp(ctx, &defs[a], &defs[b]);
+    if(cmp == 0)
+        cmp = (a < b ? -1 : (a > b ? +1 : 0));
     return cmp;
 }
 
-static int
-md_is_complex_label_bucket(MD_LABEL_HASH_TABLE* table, void* bucket)
+/* Heap sort: in place, and O(n log n) even for a bucket crafted to collide. */
+static void
+md_label_items_sort(const MD_CTX* ctx, const MD_LABEL_DEF* __counted_by(n_defs) defs, unsigned n_defs,
+                    unsigned* __counted_by(n) items, unsigned n)
 {
-    if(bucket == NULL)
-        return false;
+    unsigned beg, end, root, child, tmp;
 
-    return (MD_LABEL_HASH_ENTRY*) bucket < (MD_LABEL_HASH_ENTRY*) table->defs  ||
-           (MD_LABEL_HASH_ENTRY*) bucket >= (MD_LABEL_HASH_ENTRY*)((char*)table->defs + table->n_defs * table->def_size);
+    for(beg = n / 2; beg-- > 0; ) {
+        for(root = beg; (child = 2 * root + 1) < n; root = child) {
+            if(child + 1 < n  &&  md_label_item_cmp(ctx, defs, n_defs, items[child], items[child+1]) < 0)
+                child++;
+            if(md_label_item_cmp(ctx, defs, n_defs, items[root], items[child]) >= 0)
+                break;
+            tmp = items[root]; items[root] = items[child]; items[child] = tmp;
+        }
+    }
+    for(end = n; end-- > 1; ) {
+        tmp = items[0]; items[0] = items[end]; items[end] = tmp;
+        for(root = 0; (child = 2 * root + 1) < end; root = child) {
+            if(child + 1 < end  &&  md_label_item_cmp(ctx, defs, n_defs, items[child], items[child+1]) < 0)
+                child++;
+            if(md_label_item_cmp(ctx, defs, n_defs, items[root], items[child]) >= 0)
+                break;
+            tmp = items[root]; items[root] = items[child]; items[child] = tmp;
+        }
+    }
 }
 
 static int
-md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
+md_build_label_hashtable(MD_CTX* ctx, int footnotes)
 {
-    unsigned i, j;
+    MD_LABEL_HASH_TABLE* table = (footnotes ? &ctx->footnote_hashtable : &ctx->ref_def_hashtable);
+    unsigned n_buckets;
+    unsigned i, b, sum, cnt, beg;
+    unsigned* _Owned _Nullable begs;
+    unsigned* _Owned _Nullable items;
+    const MD_LABEL_DEF* _Nullable defs = table->defs;
 
-    if(table->n_defs == 0)
+    if(table->n_defs == 0  ||  defs == NULL)
         return 0;
 
-    table->n_buckets = (table->n_defs * 5) / 4;
-    table->buckets = malloc(table->n_buckets * sizeof(void*));
-    if(table->buckets == NULL) {
+    /* Bucket b holds items[begs[b] .. begs[b+1]), indexes into defs[]. */
+    n_buckets = (table->n_defs * 5) / 4;
+    begs = calloc(n_buckets + 1, sizeof(unsigned));
+    items = malloc(table->n_defs * sizeof(unsigned));
+    if(begs == NULL  ||  items == NULL) {
         MD_LOG("malloc() failed.");
-        goto abort;
+        free(begs);
+        free(items);
+        return -1;
     }
-    memset(table->buckets, 0, table->n_buckets * sizeof(void*));
+    {
+        unsigned* bg = begs;
+        unsigned* it = items;
 
-    /* Each member of table->buckets[] can be:
-     *  -- NULL,
-     *  -- pointer to the MD_LABEL_HASH_ENTRY, or
-     *  -- pointer to a MD_LABEL_HASH_LIST, which holds multiple pointers to
-     *     such entries.
-     */
-    for(i = 0; i < table->n_defs; i++) {
-        MD_LABEL_HASH_ENTRY* entry = (MD_LABEL_HASH_ENTRY*) ((char*) table->defs + i * table->def_size);
-        void** p_bucket = &table->buckets[entry->hash % table->n_buckets];
-        MD_LABEL_HASH_LIST* list;
-
-        if(*p_bucket == NULL) {
-            /* The bucket is empty. Make it just point to the entry. */
-            *p_bucket = entry;
-            continue;
+        for(i = 0; i < table->n_defs; i++)
+            bg[defs[i].hash % n_buckets]++;
+        for(b = 0, sum = 0; b <= n_buckets; b++) {
+            cnt = bg[b];
+            bg[b] = sum;
+            sum += cnt;
         }
+        for(i = 0; i < table->n_defs; i++)
+            it[bg[defs[i].hash % n_buckets]++] = i;
+        for(b = n_buckets; b > 0; b--)
+            bg[b] = bg[b-1];
+        bg[0] = 0;
 
-        if(!md_is_complex_label_bucket(table, *p_bucket))
-        {
-            /* The bucket already contains one entry. Lets see whether it is the
-             * same label (duplicate) or different one (hash conflict). */
-            MD_LABEL_HASH_ENTRY* old_entry = (MD_LABEL_HASH_ENTRY*) *p_bucket;
-
-            if(md_label_cmp(entry->label, entry->label_size,
-                        old_entry->label, old_entry->label_size) == 0) {
-                /* Duplicate label: We may ignore this definition. */
+        /* Sort buckets with more entries so a lookup can bisect them. Among
+         * duplicate labels, the first definition wins: make every duplicate
+         * item the index of the first one. */
+        for(b = 0; b < n_buckets; b++) {
+            beg = bg[b];
+            cnt = bg[b+1] - beg;
+            if(cnt < 2)
                 continue;
+            md_label_items_sort(ctx, defs, table->n_defs, it + beg, cnt);
+            for(i = beg + 1; i < beg + cnt; i++) {
+                if(md_label_def_cmp(ctx, &defs[it[i-1]], &defs[it[i]]) == 0)
+                    it[i] = it[i-1];
             }
-
-            /* Make the bucket complex, i.e. able to hold more entries. */
-            list = (MD_LABEL_HASH_LIST*) malloc(sizeof(MD_LABEL_HASH_LIST) +
-                        2 * sizeof(MD_LABEL_HASH_ENTRY*));
-            if(list == NULL) {
-                MD_LOG("malloc() failed.");
-                goto abort;
-            }
-            list->entries[0] = old_entry;
-            list->entries[1] = entry;
-            list->n_entries = 2;
-            list->alloc_entries = 2;
-            *p_bucket = list;
-            continue;
-        }
-
-        /* Append the entry to the complex bucket list.
-         *
-         * Note in this case we ignore potential duplicates to avoid expensive
-         * iterating over the complex bucket. Below, we revisit all the complex
-         * buckets and handle it more cheaply after the complex bucket contents
-         * is sorted. */
-        list = (MD_LABEL_HASH_LIST*) *p_bucket;
-        if(list->n_entries >= list->alloc_entries) {
-            size_t alloc_entries = list->alloc_entries + list->alloc_entries / 2;
-            MD_LABEL_HASH_LIST* list_tmp = (MD_LABEL_HASH_LIST*) realloc(list,
-                        sizeof(MD_LABEL_HASH_LIST) + alloc_entries * sizeof(MD_LABEL_HASH_ENTRY*));
-            if(list_tmp == NULL) {
-                MD_LOG("realloc() failed.");
-                goto abort;
-            }
-            list = list_tmp;
-            list->alloc_entries = (unsigned) alloc_entries;
-            table->buckets[entry->hash % table->n_buckets] = list;
-        }
-
-        list->entries[list->n_entries] = entry;
-        list->n_entries++;
-    }
-
-    /* Sort the complex buckets so we can use bsearch() with them. */
-    for(i = 0; i < table->n_buckets; i++) {
-        void* bucket = table->buckets[i];
-        MD_LABEL_HASH_LIST* list;
-
-        if(bucket == NULL)
-            continue;
-
-        if(!md_is_complex_label_bucket(table, bucket))
-            continue;
-
-        list = (MD_LABEL_HASH_LIST*) bucket;
-        qsort(list->entries, list->n_entries, sizeof(MD_LABEL_HASH_ENTRY*),
-                    md_label_hash_entry_cmp_for_sort);
-
-        /* Disable all duplicates in the complex bucket by forcing all such
-         * records to point to the 1st such entry. I.e. no matter which
-         * record is found during the lookup, it will always point to the right
-         * definition. */
-        for(j = 1; j < list->n_entries; j++) {
-            if(md_label_hash_entry_cmp(&list->entries[j-1], &list->entries[j]) == 0)
-                list->entries[j] = list->entries[j-1];
         }
     }
 
+    table->n_buckets = n_buckets;
+    free(_Take(table->bucket_begs));
+    free(_Take(table->bucket_items));
+    _Set(table->bucket_begs, table->n_bucket_begs, begs, n_buckets + 1);
+    _Set(table->bucket_items, table->n_bucket_items, items, table->n_defs);
     return 0;
-
-abort:
-    return -1;
 }
 
 static void
-md_free_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
+md_free_label_hashtable(MD_LABEL_HASH_TABLE* _Empties table)
 {
-    MD_UNUSED(ctx);
-
-    if(table->buckets != NULL) {
-        unsigned i;
-
-        for(i = 0; i < table->n_buckets; i++) {
-            void* bucket = table->buckets[i];
-            if(md_is_complex_label_bucket(table, bucket))
-                free(bucket);
-        }
-
-        free(table->buckets);
-    }
+    free(_Take(table->bucket_begs));
+    free(_Take(table->bucket_items));
+    free(_Take(table->defs));
 }
 
-static const MD_LABEL_HASH_ENTRY*
-md_lookup_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ label_size)
+/* Returns index of the definition in table->defs[], or -1. */
+static int
+md_lookup_label_hashtable(const MD_CTX* ctx, const MD_LABEL_HASH_TABLE* table,
+                          const CHAR* __counted_by(label_size) label, SZ label_size)
 {
+    const MD_LABEL_DEF* _Nullable defs = table->defs;
+    const unsigned* _Nullable begs = table->bucket_begs;
+    const unsigned* _Nullable items = table->bucket_items;
+    unsigned b, lo, hi;
     unsigned hash;
-    void* bucket;
+    int cmp;
 
-    MD_UNUSED(ctx);
-
-    if(table->n_buckets == 0)
-        return NULL;
+    if(table->n_buckets == 0  ||  defs == NULL  ||  begs == NULL  ||  items == NULL)
+        return -1;
 
     hash = md_label_hash(label, label_size);
-    bucket = table->buckets[hash % table->n_buckets];
+    b = hash % table->n_buckets;
+    lo = begs[b];
+    hi = begs[b+1];
+    while(lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        const MD_LABEL_DEF* def = &defs[items[mid]];
 
-    if(bucket == NULL) {
-        return NULL;
-    } else if(!md_is_complex_label_bucket(table, bucket)) {
-        MD_LABEL_HASH_ENTRY* entry = (MD_LABEL_HASH_ENTRY*) bucket;
-
-        if(entry->hash == hash  &&
-           md_label_cmp(entry->label, entry->label_size, label, label_size) == 0)
-            return entry;
+        if(hash != def->hash)
+            cmp = (hash < def->hash ? -1 : +1);
         else
-            return NULL;
-    } else {
-        MD_LABEL_HASH_LIST* list = (MD_LABEL_HASH_LIST*) bucket;
-        MD_LABEL_HASH_ENTRY key_buf;
-        const MD_LABEL_HASH_ENTRY* key = &key_buf;
-        MD_LABEL_HASH_ENTRY** ret;
-
-        key_buf.label = (CHAR*) label;
-        key_buf.label_size = label_size;
-        key_buf.hash = hash;
-
-        ret = (MD_LABEL_HASH_ENTRY**) bsearch(&key, list->entries,
-                    list->n_entries, sizeof(MD_LABEL_HASH_ENTRY*), md_label_hash_entry_cmp);
-        if(ret != NULL)
-            return *ret;
+            cmp = md_label_cmp(label, label_size, md_def_label(ctx, def), def->label_size);
+        if(cmp == 0)
+            return (int) items[mid];
+        if(cmp < 0)
+            hi = mid;
         else
-            return NULL;
+            lo = mid + 1;
     }
+    return -1;
 }
 
-static void*
-md_add_label_def(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ label_size)
+/* Appends a zeroed definition with the given label to the table. Returns its
+ * index, or -1. */
+static int
+md_add_label_def(MD_LABEL_HASH_TABLE* table, int label_in_pool, OFF label_off, SZ label_size,
+                 unsigned hash)
 {
-    MD_LABEL_HASH_ENTRY* entry;
+    MD_LABEL_DEF* def;
 
     if(table->n_defs >= table->alloc_defs) {
-        size_t new_alloc_defs;
-        void* new_defs;
-
-        new_alloc_defs = (table->alloc_defs > 0
+        unsigned new_alloc = (table->alloc_defs > 0
                 ? table->alloc_defs + table->alloc_defs / 2
                 : 8);
-        new_defs = realloc(table->defs, new_alloc_defs * table->def_size);
-        if(new_defs == NULL) {
-            MD_LOG("realloc() failed.");
-            return NULL;
-        }
+        MD_LABEL_DEF* _Owned _Nullable new_defs =
+                    realloc(_Take(table->defs), new_alloc * sizeof(MD_LABEL_DEF));
+        if(new_defs == NULL)
+            return -1;
+        _Set(table->defs, table->alloc_defs, new_defs, new_alloc);
+    }
+    if(table->defs == NULL)
+        return -1;
 
-        table->defs = new_defs;
-        table->alloc_defs = (unsigned) new_alloc_defs;
+    def = &table->defs[table->n_defs];
+    memset(def, 0, sizeof(MD_LABEL_DEF));
+    def->label_off = label_off;
+    def->label_size = label_size;
+    def->label_in_pool = label_in_pool;
+    def->hash = hash;
+    return (int) table->n_defs++;
+}
+
+/* Appends the text of the lines between beg and end to ctx->pool, merged as
+ * md_merge_lines() does. */
+static int
+md_merge_lines_to_pool(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* __counted_by(n_lines) lines,
+                       MD_SIZE n_lines, CHAR line_break_replacement_char, OFF* p_off, SZ* p_size)
+{
+    SZ need = ctx->n_pool + (end - beg);
+    SZ old_alloc = ctx->alloc_pool;
+    SZ alloc = 0;
+    CHAR* _Owned _Nullable __counted_by_or_null(alloc) pool = NULL;
+
+    _Set(pool, alloc, _Take(ctx->pool), old_alloc);
+
+    if(need > alloc) {
+        SZ new_alloc = need + need / 2 + 64;
+        CHAR* _Owned _Nullable new_pool = realloc(pool, new_alloc * sizeof(CHAR));
+        if(new_pool == NULL) {
+            MD_LOG("realloc() failed.");
+            ctx->n_pool = 0;
+            return -1;
+        }
+        pool = new_pool;
+        alloc = new_alloc;
+    }
+    if(pool == NULL) {
+        /* Only when nothing is merged into an empty pool. */
+        *p_off = 0;
+        *p_size = 0;
+        return 0;
     }
 
-    entry = (MD_LABEL_HASH_ENTRY*)((char*)table->defs + table->n_defs * table->def_size);
-    memset(entry, 0, table->def_size);
-    entry->label = label;
-    entry->label_size = label_size;
-    entry->hash = md_label_hash(label, label_size);
-
-    table->n_defs++;
-
-    return entry;
+    md_merge_lines(ctx, beg, end, lines, n_lines, line_break_replacement_char,
+                   pool + ctx->n_pool, p_size);
+    *p_off = ctx->n_pool;
+    ctx->n_pool += *p_size;
+    free(_Take(ctx->pool));
+    _Set(ctx->pool, ctx->alloc_pool, pool, alloc);
+    return 0;
 }
 
 
@@ -1994,27 +2020,16 @@ md_add_label_def(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ 
  ***  Link Reference Definitions  ***
  ************************************/
 
-struct MD_REF_DEF_tag {
-    MD_LABEL_HASH_ENTRY entry;
-    CHAR* title;
-    SZ title_size;
-    OFF dest_beg;
-    OFF dest_end;
-    unsigned char label_needs_free : 1;
-    unsigned char title_needs_free : 1;
-};
-
 static int
 md_build_ref_def_hashtable(MD_CTX* ctx)
 {
-    return md_build_label_hashtable(ctx, &ctx->ref_def_hashtable);
+    return md_build_label_hashtable(ctx, false);
 }
 
-static const MD_REF_DEF*
-md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
+static int
+md_lookup_ref_def(const MD_CTX* ctx, const CHAR* __counted_by(label_size) label, SZ label_size)
 {
-    return (const MD_REF_DEF*) md_lookup_label_hashtable(ctx,
-                &ctx->ref_def_hashtable, label, label_size);
+    return md_lookup_label_hashtable(ctx, &ctx->ref_def_hashtable, label, label_size);
 }
 
 
@@ -2022,16 +2037,8 @@ md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
  ***  Footnote Definitions   ***
  *******************************/
 
-struct MD_FOOTNOTE_DEF_tag {
-    MD_LABEL_HASH_ENTRY entry;
-    unsigned int index;         /* 0 = unreferenced; 1-based order of first reference */
-    unsigned int ref_count;     /* Number of references to this footnote. */
-    MD_LINE* content_lines;     /* always heap-allocated; freed by md_free_footnote_defs */
-    MD_SIZE n_content_lines;
-};
-
 static int
-md_is_footnote_label(MD_CTX* ctx, OFF beg, OFF* p_end)
+md_is_footnote_label(const MD_CTX* ctx, OFF beg, OFF* p_end)
 {
     OFF end = beg;
 
@@ -2056,15 +2063,14 @@ md_is_footnote_label(MD_CTX* ctx, OFF beg, OFF* p_end)
  * Returns -1 on memory allocation error.
  */
 static int
-md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
+md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
     OFF off;
     OFF label_beg, label_end;
-    MD_LINE* content_lines = NULL;
-    MD_FOOTNOTE_DEF* def;
     MD_SIZE n;
     MD_SIZE n_content_lines;
-    int ret = 0;
+    SZ lines_off;
+    int def_index;
 
     /* Caller guarantees: n_lines >= 1 and lines[0] starts with [^. */
     MD_ASSERT(n_lines >= 1);
@@ -2121,62 +2127,56 @@ md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
      * Lines 1..n-1 are stored verbatim (md4c strips indentation before
      * handing us MD_LINE, so no further adjustment is needed). */
     n_content_lines = (off >= lines[0].end  &&  n > 1) ? n - 1 : n;
-    content_lines = (MD_LINE*) malloc(n_content_lines * sizeof(MD_LINE));
-    if(content_lines == NULL) {
-        MD_LOG("malloc() failed.");
-        ret = -1;
-        goto abort;
+    if(ctx->n_footnote_lines + n_content_lines > ctx->alloc_footnote_lines) {
+        SZ new_alloc = ctx->n_footnote_lines + n_content_lines + ctx->alloc_footnote_lines / 2 + 8;
+        MD_LINE* _Owned _Nullable new_lines =
+                    realloc(_Take(ctx->footnote_lines), new_alloc * sizeof(MD_LINE));
+        if(new_lines == NULL) {
+            MD_LOG("realloc() failed.");
+            ctx->n_footnote_lines = 0;
+            return -1;
+        }
+        _Set(ctx->footnote_lines, ctx->alloc_footnote_lines, new_lines, new_alloc);
     }
+    if(ctx->footnote_lines == NULL)
+        return -1;
+    lines_off = ctx->n_footnote_lines;
 
     if(n_content_lines < n) {
-        memcpy(content_lines, lines + 1, n_content_lines * sizeof(MD_LINE));
+        memcpy(ctx->footnote_lines + lines_off, lines + 1, n_content_lines * sizeof(MD_LINE));
     } else {
-        content_lines[0].beg = off;
-        content_lines[0].end = lines[0].end;
+        ctx->footnote_lines[lines_off].beg = off;
+        ctx->footnote_lines[lines_off].end = lines[0].end;
         if(n > 1)
-            memcpy(content_lines + 1, lines + 1, (n - 1) * sizeof(MD_LINE));
+            memcpy(ctx->footnote_lines + lines_off + 1, lines + 1, (n - 1) * sizeof(MD_LINE));
     }
 
-    def = (MD_FOOTNOTE_DEF*) md_add_label_def(ctx, &ctx->footnote_hashtable,
-                (CHAR*) STR(label_beg), label_end - label_beg);
-    if(def == NULL) {
-        ret = -1;
-        goto abort;
+    def_index = md_add_label_def(&ctx->footnote_hashtable, false, label_beg, label_end - label_beg,
+                md_label_hash(STR(label_beg), label_end - label_beg));
+    if(def_index < 0  ||  ctx->footnote_hashtable.defs == NULL) {
+        MD_LOG("realloc() failed.");
+        return -1;
     }
-    def->content_lines = content_lines;
-    def->n_content_lines = n_content_lines;
 
+    ctx->n_footnote_lines += n_content_lines;
+    ctx->footnote_hashtable.defs[def_index].content_lines_off = lines_off;
+    ctx->footnote_hashtable.defs[def_index].n_content_lines = n_content_lines;
     return (int) n;
-
-abort:
-    free(content_lines);
-    return ret;
 }
 
-static MD_FOOTNOTE_DEF*
-md_lookup_footnote_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
+static int
+md_lookup_footnote_def(const MD_CTX* ctx, const CHAR* __counted_by(label_size) label, SZ label_size)
 {
-    return (MD_FOOTNOTE_DEF*) md_lookup_label_hashtable(ctx,
-                &ctx->footnote_hashtable, label, label_size);
+    return md_lookup_label_hashtable(ctx, &ctx->footnote_hashtable, label, label_size);
 }
 
 static int
 md_build_footnote_def_hashtable(MD_CTX* ctx)
 {
-    return md_build_label_hashtable(ctx, &ctx->footnote_hashtable);
+    return md_build_label_hashtable(ctx, true);
 }
 
-static void
-md_free_footnote_defs(MD_CTX* ctx)
-{
-    unsigned i;
 
-    md_free_label_hashtable(ctx, &ctx->footnote_hashtable);
-
-    for(i = 0; i < ctx->footnote_hashtable.n_defs; i++)
-        free(ctx->footnote_hashtable.footnote_defs[i].content_lines);
-    free(ctx->footnote_hashtable.footnote_defs);
-}
 
 
 /***************************
@@ -2192,14 +2192,14 @@ struct MD_LINK_ATTR_tag {
     OFF dest_beg;
     OFF dest_end;
 
-    CHAR* title;
+    OFF title_off;
     SZ title_size;
-    int title_needs_free;
+    int title_in_pool;
 };
 
 
 static int
-md_is_link_label(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
+md_is_link_label(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg,
                  OFF* p_end, MD_SIZE* p_beg_line_index, MD_SIZE* p_end_line_index,
                  OFF* p_contents_beg, OFF* p_contents_end)
 {
@@ -2358,7 +2358,7 @@ md_is_link_destination(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
 }
 
 static int
-md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
+md_is_link_title(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg,
                  OFF* p_end, MD_SIZE* p_beg_line_index, MD_SIZE* p_end_line_index,
                  OFF* p_contents_beg, OFF* p_contents_end)
 {
@@ -2426,7 +2426,7 @@ md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
  * Returns -1 in case of an error (out of memory).
  */
 static int
-md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
+md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
     OFF label_contents_beg;
     OFF label_contents_end;
@@ -2441,7 +2441,8 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
     OFF off;
     MD_SIZE line_index = 0;
     MD_SIZE tmp_line_index;
-    MD_REF_DEF* def = NULL;
+    int def_index;
+    MD_REF_DEF* def;
     int ret = 0;
 
     /* Link label. */
@@ -2493,61 +2494,57 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
     if(off < lines[line_index].end)
         return false;
 
-    if(label_is_multiline) {
-        CHAR* label;
-        SZ label_size;
+    {
+        OFF label_off = label_contents_beg;
+        SZ label_size = label_contents_end - label_contents_beg;
+        OFF title_off = title_contents_beg;
+        SZ title_size = title_contents_end - title_contents_beg;
 
-        MD_CHECK(md_merge_lines_alloc(ctx, label_contents_beg, label_contents_end,
-                    lines + label_contents_line_index, n_lines - label_contents_line_index,
-                    _T(' '), &label, &label_size));
-        def = (MD_REF_DEF*) md_add_label_def(ctx, &ctx->ref_def_hashtable, label, label_size);
-        if(def == NULL) {
+        if(label_is_multiline) {
+            MD_CHECK(md_merge_lines_to_pool(ctx, label_contents_beg, label_contents_end,
+                        lines + label_contents_line_index, n_lines - label_contents_line_index,
+                        _T(' '), &label_off, &label_size));
+        }
+        if(title_is_multiline) {
+            MD_CHECK(md_merge_lines_to_pool(ctx, title_contents_beg, title_contents_end,
+                        lines + title_contents_line_index, n_lines - title_contents_line_index,
+                        _T('\n'), &title_off, &title_size));
+        }
+
+        def_index = md_add_label_def(&ctx->ref_def_hashtable, label_is_multiline,
+                    label_off, label_size,
+                    md_label_hash(md_str(ctx, label_is_multiline, label_off, label_size), label_size));
+        if(def_index < 0  ||  ctx->ref_def_hashtable.defs == NULL) {
+            MD_LOG("realloc() failed.");
             ret = -1;
-            free(label);
             goto abort;
         }
-        def->label_needs_free = true;
-    } else {
-        def = (MD_REF_DEF*) md_add_label_def(ctx, &ctx->ref_def_hashtable,
-                    STR(label_contents_beg), label_contents_end - label_contents_beg);
-        if(def == NULL) {
-            ret = -1;
-            goto abort;
-        }
-    }
 
-    if(title_is_multiline) {
-        MD_CHECK(md_merge_lines_alloc(ctx, title_contents_beg, title_contents_end,
-                    lines + title_contents_line_index, n_lines - title_contents_line_index,
-                    _T('\n'), &def->title, &def->title_size));
-        def->title_needs_free = true;
-    } else {
-        def->title = (CHAR*) STR(title_contents_beg);
-        def->title_size = title_contents_end - title_contents_beg;
+        def = &ctx->ref_def_hashtable.defs[def_index];
+        def->title_off = title_off;
+        def->title_size = title_size;
+        def->title_in_pool = title_is_multiline;
+        def->dest_beg = dest_contents_beg;
+        def->dest_end = dest_contents_end;
     }
-
-    def->dest_beg = dest_contents_beg;
-    def->dest_end = dest_contents_end;
 
     /* Success. */
     return line_index + 1;
 
 abort:
-    /* Failure. A non-NULL def is already committed to ctx->ref_def_hashtable,
-     * which owns its label and title and frees them in md_free_ref_defs().
-     * The def == NULL path frees its local label itself, above. */
     return ret;
 }
 
 static int
-md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+md_is_link_reference(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                      OFF beg, OFF end, MD_LINK_ATTR* attr)
 {
-    const MD_REF_DEF* def;
+    int def_index;
     const MD_LINE* beg_line;
     int is_multiline;
-    CHAR* label;
+    OFF label_off;
     SZ label_size;
+    SZ saved_n_pool = ctx->n_pool;
     int ret = false;
 
     MD_ASSERT(CH(beg) == _T('[') || CH(beg) == _T('!'));
@@ -2564,28 +2561,28 @@ md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     is_multiline = (end > beg_line->end);
 
     if(is_multiline) {
-        MD_CHECK(md_merge_lines_alloc(ctx, beg, end, beg_line,
-                 (int)(n_lines - (beg_line - lines)), _T(' '), &label, &label_size));
+        /* Only for the lookup: dropped from the pool right below. */
+        MD_CHECK(md_merge_lines_to_pool(ctx, beg, end, beg_line,
+                 (int)(n_lines - (beg_line - lines)), _T(' '), &label_off, &label_size));
     } else {
-        label = (CHAR*) STR(beg);
+        label_off = beg;
         label_size = end - beg;
     }
 
-    def = md_lookup_ref_def(ctx, label, label_size);
-    if(def != NULL) {
+    def_index = md_lookup_ref_def(ctx, md_str(ctx, is_multiline, label_off, label_size), label_size);
+    ctx->n_pool = saved_n_pool;
+
+    if(def_index >= 0  &&  ctx->ref_def_hashtable.defs != NULL) {
+        const MD_REF_DEF* def = &ctx->ref_def_hashtable.defs[def_index];
+
         attr->dest_beg = def->dest_beg;
         attr->dest_end = def->dest_end;
-        attr->title = def->title;
+        attr->title_off = def->title_off;
         attr->title_size = def->title_size;
-        attr->title_needs_free = false;
-    }
+        attr->title_in_pool = def->title_in_pool;
 
-    if(is_multiline)
-        free(label);
-
-    if(def != NULL) {
         /* See https://github.com/mity/md4c/issues/238 */
-        MD_SIZE output_size_estimation = def->entry.label_size + def->title_size + def->dest_end - def->dest_beg;
+        MD_SIZE output_size_estimation = def->label_size + def->title_size + def->dest_end - def->dest_beg;
         if(output_size_estimation < ctx->max_ref_def_output) {
             ctx->max_ref_def_output -= output_size_estimation;
             ret = true;
@@ -2600,7 +2597,7 @@ abort:
 }
 
 static int
-md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                        OFF beg, OFF* p_end, MD_LINK_ATTR* attr)
 {
     MD_SIZE line_index = 0;
@@ -2631,9 +2628,9 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     if(off < ctx->size  &&  CH(off) == _T(')')) {
         attr->dest_beg = off;
         attr->dest_end = off;
-        attr->title = NULL;
+        attr->title_off = 0;
         attr->title_size = 0;
-        attr->title_needs_free = false;
+        attr->title_in_pool = false;
         off++;
         *p_end = off;
         return true;
@@ -2674,18 +2671,19 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     off++;
 
     if(title_contents_beg >= title_contents_end) {
-        attr->title = NULL;
+        attr->title_off = 0;
         attr->title_size = 0;
-        attr->title_needs_free = false;
+        attr->title_in_pool = false;
     } else if(!title_is_multiline) {
-        attr->title = (CHAR*) STR(title_contents_beg);
+        attr->title_off = title_contents_beg;
         attr->title_size = title_contents_end - title_contents_beg;
-        attr->title_needs_free = false;
+        attr->title_in_pool = false;
     } else {
-        MD_CHECK(md_merge_lines_alloc(ctx, title_contents_beg, title_contents_end,
+        /* In the pool until the end of md_process_normal_block_contents(). */
+        MD_CHECK(md_merge_lines_to_pool(ctx, title_contents_beg, title_contents_end,
                     lines + title_contents_line_index, n_lines - title_contents_line_index,
-                    _T('\n'), &attr->title, &attr->title_size));
-        attr->title_needs_free = true;
+                    _T('\n'), &attr->title_off, &attr->title_size));
+        attr->title_in_pool = true;
     }
 
     *p_end = off;
@@ -2695,24 +2693,7 @@ abort:
     return ret;
 }
 
-static void
-md_free_ref_defs(MD_CTX* ctx)
-{
-    unsigned i;
 
-    md_free_label_hashtable(ctx, &ctx->ref_def_hashtable);
-
-    for(i = 0; i < ctx->ref_def_hashtable.n_defs; i++) {
-        MD_REF_DEF* def = &ctx->ref_def_hashtable.ref_defs[i];
-
-        if(def->label_needs_free)
-            free((void*) def->entry.label);
-        if(def->title_needs_free)
-            free(def->title);
-    }
-
-    free(ctx->ref_def_hashtable.ref_defs);
-}
 
 
 /******************************************
@@ -2723,7 +2704,7 @@ md_free_ref_defs(MD_CTX* ctx)
  *
  * (1) We go through the block text and collect all significant characters
  *     which may start/end a span or some other significant position into
- *     ctx->marks[]. Core of this is what md_collect_marks() does.
+ *     MARKS[]. Core of this is what md_collect_marks() does.
  *
  *     We also do some very brief preliminary context-less analysis, whether
  *     it might be opener or closer (e.g. of an emphasis span).
@@ -2784,13 +2765,8 @@ md_free_ref_defs(MD_CTX* ctx)
  * cache line.)
  */
 struct MD_MARK_tag {
-    union {
-        struct {
-            OFF beg;
-            OFF end;
-        };
-        void* pointer; /* Dummy marks can sometimes store a pointer */
-    };
+    OFF beg;
+    OFF end;
 
     /* For unresolved openers, 'next' may be used to form a stack of
      * unresolved open openers.
@@ -2805,6 +2781,18 @@ struct MD_MARK_tag {
 };
 
 /* Mark flags (these apply to ALL mark types). */
+/* Growable arrays in MD_CTX are _Nullable (growing one moves it out of ctx
+ * for a moment), but they are never NULL while in use. */
+static inline MD_MARK* __bidi_indexable
+md_marks(const MD_CTX* ctx)
+{
+    MD_MARK* _Nullable marks = ctx->marks;
+    if(marks == NULL)
+        abort();
+    return marks;
+}
+#define MARKS   md_marks(ctx)
+
 #define MD_MARK_POTENTIAL_OPENER            0x01  /* Maybe opener. */
 #define MD_MARK_POTENTIAL_CLOSER            0x02  /* Maybe closer. */
 #define MD_MARK_OPENER                      0x04  /* Definitely opener. */
@@ -2825,14 +2813,14 @@ struct MD_MARK_tag {
 #define MD_MARK_BRACKET_FOOTNOTEREF         0x80  /* For '[', To distinguish footnotes. */
 #define MD_MARK_DUMMY_BRACKET_CONSUMED      0x20  /* For the dummy after '[', opener already paired. */
 
-static MD_MARKSTACK*
-md_emph_stack(MD_CTX* ctx, MD_CHAR ch, unsigned flags)
+static int
+md_emph_stack(const MD_CTX* ctx, MD_CHAR ch, unsigned flags)
 {
-    MD_MARKSTACK* stack;
+    int stack;
 
     switch(ch) {
-        case '*':   stack = &ASTERISK_OPENERS_oo_mod3_0; break;
-        case '_':   stack = &UNDERSCORE_OPENERS_oo_mod3_0; break;
+        case '*':   stack = ASTERISK_OPENERS_oo_mod3_0_IDX; break;
+        case '_':   stack = UNDERSCORE_OPENERS_oo_mod3_0_IDX; break;
         default:    MD_UNREACHABLE();
     }
 
@@ -2849,45 +2837,53 @@ md_emph_stack(MD_CTX* ctx, MD_CHAR ch, unsigned flags)
     return stack;
 }
 
-static MD_MARKSTACK*
-md_opener_stack(MD_CTX* ctx, int mark_index)
+static int
+md_opener_stack(const MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
 
     switch(mark->ch) {
         case _T('*'):
         case _T('_'):   return md_emph_stack(ctx, mark->ch, mark->flags);
 
-        case _T('~'):   return (mark->end - mark->beg == 1) ? &TILDE_OPENERS_1 : &TILDE_OPENERS_2;
+        case _T('~'):   return (mark->end - mark->beg == 1) ? TILDE_OPENERS_1_IDX : TILDE_OPENERS_2_IDX;
 
-        case _T('^'):   return &CARET_OPENERS;
-        case _T('|'):   return &PIPE_OPENERS;
-        case _T('='):   return &EQUAL_OPENERS;
-        case _T('+'):   return &PLUS_OPENERS;
+        case _T('^'):   return CARET_OPENERS_IDX;
+        case _T('|'):   return PIPE_OPENERS_IDX;
+        case _T('='):   return EQUAL_OPENERS_IDX;
+        case _T('+'):   return PLUS_OPENERS_IDX;
 
         default:        MD_UNREACHABLE();
     }
 }
 
-static MD_MARK*
-md_add_mark(MD_CTX* ctx)
+/* Out of line so that md_add_mark(), called per mark, inlines into the
+ * scanners: Safe C's realloc also zeroes the new tail, which is a lot of code. */
+static __attribute__((noinline)) int
+md_grow_marks(MD_CTX* ctx)
 {
-    if(ctx->n_marks >= ctx->alloc_marks) {
-        MD_MARK* new_marks;
-
-        ctx->alloc_marks = (ctx->alloc_marks > 0
-                ? ctx->alloc_marks + ctx->alloc_marks / 2
-                : 64);
-        new_marks = realloc(ctx->marks, ctx->alloc_marks * sizeof(MD_MARK));
-        if(new_marks == NULL) {
-            MD_LOG("realloc() failed.");
-            return NULL;
-        }
-
-        ctx->marks = new_marks;
+    int new_alloc = (ctx->alloc_marks > 0
+            ? ctx->alloc_marks + ctx->alloc_marks / 2
+            : 64);
+    MD_MARK* _Owned _Nullable new_marks =
+                realloc(_Take(ctx->marks), new_alloc * sizeof(MD_MARK));
+    if(new_marks == NULL) {
+        MD_LOG("realloc() failed.");
+        return -1;
     }
 
-    return &ctx->marks[ctx->n_marks++];
+    _Set(ctx->marks, ctx->alloc_marks, new_marks, new_alloc);
+    return 0;
+}
+
+static inline MD_MARK* _Nullable
+md_add_mark(MD_CTX* ctx)
+{
+    if(ctx->n_marks >= ctx->alloc_marks  &&  md_grow_marks(ctx) != 0)
+        return NULL;
+    if(ctx->marks == NULL)
+        return NULL;
+    return &MARKS[ctx->n_marks++];
 }
 
 #define ADD_MARK_()                                                     \
@@ -2912,42 +2908,28 @@ md_add_mark(MD_CTX* ctx)
 
 
 static inline void
-md_mark_stack_push(MD_CTX* ctx, MD_MARKSTACK* stack, int mark_index)
+md_mark_stack_push(MD_CTX* ctx, int stack, int mark_index)
 {
-    ctx->marks[mark_index].next = stack->top;
-    stack->top = mark_index;
+    MARKS[mark_index].next = ctx->opener_stacks[stack].top;
+    ctx->opener_stacks[stack].top = mark_index;
 }
 
 static inline int
-md_mark_stack_pop(MD_CTX* ctx, MD_MARKSTACK* stack)
+md_mark_stack_pop(MD_CTX* ctx, int stack)
 {
-    int top = stack->top;
+    int top = ctx->opener_stacks[stack].top;
     if(top >= 0)
-        stack->top = ctx->marks[top].next;
+        ctx->opener_stacks[stack].top = MARKS[top].next;
     return top;
 }
 
-/* Sometimes, we need to store a pointer into the mark. It can only happen
- * for dummy marks. */
-static inline void
-md_mark_store_ptr(MD_CTX* ctx, int mark_index, void* ptr)
-{
-    MD_ASSERT(ctx->marks[mark_index].ch == 'D');
-    ctx->marks[mark_index].pointer = ptr;
-}
 
-static inline void*
-md_mark_get_ptr(MD_CTX* ctx, int mark_index)
-{
-    MD_ASSERT(ctx->marks[mark_index].ch == 'D');
-    return ctx->marks[mark_index].pointer;
-}
 
 static inline void
 md_resolve_range(MD_CTX* ctx, int opener_index, int closer_index)
 {
-    MD_MARK* opener = &ctx->marks[opener_index];
-    MD_MARK* closer = &ctx->marks[closer_index];
+    MD_MARK* opener = &MARKS[opener_index];
+    MD_MARK* closer = &MARKS[closer_index];
 
     /* Interconnect opener and closer and mark both as resolved. */
     opener->next = closer_index;
@@ -2965,8 +2947,8 @@ md_pop_openers(MD_CTX* ctx, int opener_index)
     int i;
 
     for(i = 0; i < (int) SIZEOF_ARRAY(ctx->opener_stacks); i++) {
-        MD_MARKSTACK* stack = &ctx->opener_stacks[i];
-        while(stack->top >= opener_index)
+        int stack = i;
+        while(ctx->opener_stacks[stack].top >= opener_index)
             md_mark_stack_pop(ctx, stack);
     }
 }
@@ -2977,7 +2959,7 @@ md_disable_marks(MD_CTX* ctx, int mark_index0, int mark_index1)
     int i;
 
     for(i = mark_index0; i < mark_index1; i++) {
-        MD_MARK* mark = &ctx->marks[i];
+        MD_MARK* mark = &MARKS[i];
 
         mark->ch = 'D';
         mark->flags = 0;
@@ -3041,8 +3023,8 @@ md_build_mark_char_map(MD_CTX* ctx)
 }
 
 static int
-md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
-                MD_MARK* opener, MD_MARK* closer,
+md_is_code_span(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, OFF beg,
+                MD_MARK* __bidi_indexable opener, MD_MARK* __bidi_indexable closer,
                 OFF last_potential_closers[CODESPAN_MARK_MAXLEN],
                 int* p_reached_paragraph_end)
 {
@@ -3265,7 +3247,7 @@ md_is_autolink(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end, int* p_missing_mai
 }
 
 static int
-md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_mode)
+md_collect_marks(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, int table_mode)
 {
     MD_SIZE line_index;
     int ret = 0;
@@ -3289,12 +3271,16 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
     #define IS_MARK_CHAR(off)   (ctx->mark_char_map[(unsigned char) CH(off)])
 #endif
 
+#ifndef MD4C_USE_UTF16
+            off = (OFF) md_scan(ctx->text, ctx->size, off, line->end, ctx->mark_char_map, 0xff);
+#else
             /* Optimization: Use some loop unrolling. */
             while(off + 3 < line->end  &&  !IS_MARK_CHAR(off+0)  &&  !IS_MARK_CHAR(off+1)
                                        &&  !IS_MARK_CHAR(off+2)  &&  !IS_MARK_CHAR(off+3))
                 off += 4;
             while(off < line->end  &&  !IS_MARK_CHAR(off+0))
                 off++;
+#endif
 
             if(off >= line->end)
                 break;
@@ -3414,7 +3400,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
             /* A potential entity end. */
             if(ch == _T(';')) {
                 /* We surely cannot be entity unless the previous mark is '&'. */
-                if(ctx->n_marks > 0  &&  ctx->marks[ctx->n_marks-1].ch == _T('&'))
+                if(ctx->n_marks > 0  &&  MARKS[ctx->n_marks-1].ch == _T('&'))
                     ADD_MARK(ch, off, off+1, MD_MARK_POTENTIAL_CLOSER);
 
                 off++;
@@ -3439,8 +3425,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     if(is_html) {
                         ADD_MARK(_T('<'), off, off, MD_MARK_OPENER | MD_MARK_RESOLVED);
                         ADD_MARK(_T('>'), html_end, html_end, MD_MARK_CLOSER | MD_MARK_RESOLVED);
-                        ctx->marks[ctx->n_marks-2].next = ctx->n_marks-1;
-                        ctx->marks[ctx->n_marks-1].prev = ctx->n_marks-2;
+                        MARKS[ctx->n_marks-2].next = ctx->n_marks-1;
+                        MARKS[ctx->n_marks-1].prev = ctx->n_marks-2;
                         off = html_end;
 
                         /* Advance the current line accordingly. */
@@ -3459,8 +3445,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
 
                     ADD_MARK(_T('<'), off, off+1, MD_MARK_OPENER | flags);
                     ADD_MARK(_T('>'), autolink_end-1, autolink_end, MD_MARK_CLOSER | flags);
-                    ctx->marks[ctx->n_marks-2].next = ctx->n_marks-1;
-                    ctx->marks[ctx->n_marks-1].prev = ctx->n_marks-2;
+                    MARKS[ctx->n_marks-2].next = ctx->n_marks-1;
+                    MARKS[ctx->n_marks-1].prev = ctx->n_marks-2;
                     off = autolink_end;
                     continue;
                 }
@@ -3508,9 +3494,9 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
             /* A potential permissive URL autolink. */
             if(ch == _T(':')) {
                 static const struct {
-                    const CHAR* scheme;
+                    CHAR scheme[8];
                     SZ scheme_size;
-                    const CHAR* suffix;
+                    CHAR suffix[4];
                     SZ suffix_size;
                 } scheme_map[] = {
                     /* In the order from the most frequently used, arguably. */
@@ -3709,22 +3695,24 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
      * The resolving itself is deferred to md_resolve_brackets().
      */
 
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
 
     if(mark->flags & MD_MARK_POTENTIAL_OPENER) {
         if(BRACKET_OPENERS.top >= 0)
-            ctx->marks[BRACKET_OPENERS.top].flags |= MD_MARK_BRACKET_HASNESTED;
+            MARKS[BRACKET_OPENERS.top].flags |= MD_MARK_BRACKET_HASNESTED;
 
         /* Retain the parent even after the initial pairing. A bracket in a
          * link destination may later be disabled, freeing its closer. */
-        ctx->marks[mark_index+1].next = BRACKET_OPENERS.top;
-        md_mark_stack_push(ctx, &BRACKET_OPENERS, mark_index);
+        MARKS[mark_index+1].next = BRACKET_OPENERS.top;
+        md_mark_stack_push(ctx, BRACKET_OPENERS_IDX, mark_index);
         return;
     }
 
     if(BRACKET_OPENERS.top >= 0) {
-        int opener_index = md_mark_stack_pop(ctx, &BRACKET_OPENERS);
-        MD_MARK* opener = &ctx->marks[opener_index];
+        int opener_index = md_mark_stack_pop(ctx, BRACKET_OPENERS_IDX);
+        MD_MARK* opener = &MARKS[opener_index];
+
+        mark = &MARKS[mark_index];
 
         /* Interconnect the opener and closer. */
         opener->next = mark_index;
@@ -3732,7 +3720,7 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
 
         /* Queue closers so reassigning an opener does not change the queue. */
         if(ctx->unresolved_link_tail >= 0)
-            ctx->marks[ctx->unresolved_link_tail].next = mark_index;
+            MARKS[ctx->unresolved_link_tail].next = mark_index;
         else
             ctx->unresolved_link_head = mark_index;
         ctx->unresolved_link_tail = mark_index;
@@ -3743,17 +3731,17 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
 /* Find an opener which has neither been disabled nor consumed by a closer.
  * Compress the parent chain to avoid repeatedly visiting discarded openers. */
 static int
-md_bracket_opener(MD_CTX* ctx, int opener_index)
+md_bracket_opener(const MD_CTX* ctx, int opener_index)
 {
     int index = opener_index;
 
-    while(index >= 0  &&  (ctx->marks[index].ch == _T('D')  ||
-                          (ctx->marks[index+1].flags & MD_MARK_DUMMY_BRACKET_CONSUMED)))
-        index = ctx->marks[index+1].next;
+    while(index >= 0  &&  (MARKS[index].ch == _T('D')  ||
+                          (MARKS[index+1].flags & MD_MARK_DUMMY_BRACKET_CONSUMED)))
+        index = MARKS[index+1].next;
 
     while(opener_index != index) {
-        int parent = ctx->marks[opener_index+1].next;
-        ctx->marks[opener_index+1].next = index;
+        int parent = MARKS[opener_index+1].next;
+        MARKS[opener_index+1].next = index;
         opener_index = parent;
     }
 
@@ -3761,21 +3749,25 @@ md_bracket_opener(MD_CTX* ctx, int opener_index)
 }
 
 /* Forward declaration. */
-static void md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+static void md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                                      int mark_beg, int mark_end);
 
 /* Try to resolve a bracket pair as a wiki link '[[destination]]' or
  * '[[destination|label]]'.
  * Returns true if resolved, false if not a wiki link, -1 on error. */
 static int
-md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                             int opener_index, int closer_index,
-                            MD_MARK* opener, MD_MARK* closer,
-                            MD_MARK* next_opener, MD_MARK* next_closer,
+                            int next_opener_i, int next_closer_i,
                             OFF* last_link_beg, OFF* last_link_end,
                             int* p_closer_index)
 {
+    MD_MARK* opener = &MARKS[opener_index];
+    MD_MARK* closer = &MARKS[closer_index];
+    MD_MARK* _Nullable next_opener = (next_opener_i >= 0 ? &MARKS[next_opener_i] : NULL);
+    MD_MARK* _Nullable next_closer = (next_closer_i >= 0 ? &MARKS[next_closer_i] : NULL);
     MD_MARK* delim = NULL;
+    int has_delim = false;
     int delim_index;
     OFF dest_beg, dest_end;
     OFF off;
@@ -3797,9 +3789,10 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
      * wiki-link has to be below the 100 characters.) */
     delim_index = opener_index + 1;
     while(delim_index < closer_index) {
-        MD_MARK* m = &ctx->marks[delim_index];
+        MD_MARK* m = &MARKS[delim_index];
         if(m->ch == _T('|')  &&  m->end - m->beg == 1  &&  !(m->flags & MD_MARK_RESOLVED)) {
             delim = m;
+            has_delim = true;
             break;
         }
         if(m->ch != _T('D')) {
@@ -3823,40 +3816,55 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     }
 
     md_pop_openers(ctx, opener_index);
+    opener = &MARKS[opener_index];
+    closer = &MARKS[closer_index];
+    next_opener = &MARKS[next_opener_i];
+    next_closer = &MARKS[next_closer_i];
 
-    if(delim != NULL) {
+    if(has_delim) {
+        delim = &MARKS[delim_index];
+        /* md_disable_marks() leaves delim and the closer as they are. */
         if(delim->end < closer->beg) {
-            md_disable_marks(ctx, opener_index+1, delim_index);
             delim->flags |= MD_MARK_RESOLVED;
             opener->end = delim->beg;
+            md_disable_marks(ctx, opener_index+1, delim_index);
         } else {
             /* The pipe is just before the closer: [[foo|]] */
-            md_disable_marks(ctx, opener_index+1, closer_index);
             closer->beg = delim->beg;
+            md_disable_marks(ctx, opener_index+1, closer_index);
         }
+        opener = &MARKS[opener_index];
+        closer = &MARKS[closer_index];
+        next_opener = &MARKS[next_opener_i];
+        next_closer = &MARKS[next_closer_i];
     }
 
     opener->beg = next_opener->beg;
     closer->end = next_closer->end;
     md_resolve_range(ctx, opener_index, closer_index);
+    opener = &MARKS[opener_index];
+    closer = &MARKS[closer_index];
 
     *last_link_beg = opener->beg;
     *last_link_end = closer->end;
 
-    if(delim != NULL)
+    if(has_delim)
         md_analyze_link_contents(ctx, lines, n_lines, delim_index+1, closer_index);
 
-    *p_closer_index = next_closer->next;
+    *p_closer_index = MARKS[next_closer_i].next;
     return true;
 }
 
 /* Resolve footnote references [^label] in the current block. */
 static int
-md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
+md_resolve_bracket_footnote(MD_CTX* ctx, int opener_index,
                             OFF* last_link_beg, OFF* last_link_end,
                             int* p_closer_index)
 {
+    MD_MARK* opener = &MARKS[opener_index];
+    MD_MARK* closer;
     MD_MARK* index_mark;
+    int def_index;
     MD_FOOTNOTE_DEF* def;
     OFF label_beg, label_end;
 
@@ -3865,7 +3873,7 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
     if(opener->ch != _T('[')  ||  opener->end >= ctx->size  ||  CH(opener->end) != _T('^'))
         return false;
 
-    closer = &ctx->marks[opener->next];
+    closer = &MARKS[opener->next];
 
     /* Verify the label satisfies the label rules. */
     label_beg = opener->end + 1;
@@ -3875,9 +3883,10 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
     if(label_beg >= label_end)
         return false;   /* empty label */
 
-    def = md_lookup_footnote_def(ctx, STR(label_beg), label_end - label_beg);
-    if(def == NULL)
+    def_index = md_lookup_footnote_def(ctx, STR(label_beg), label_end - label_beg);
+    if(def_index < 0  ||  ctx->footnote_hashtable.defs == NULL)
         return false;
+    def = &ctx->footnote_hashtable.defs[def_index];
 
     /* Expand the opener to eat the '^' only for a resolved footnote. */
     opener->end = label_beg;
@@ -3886,7 +3895,7 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
     if(def->index == 0) {
         def->index = ++ctx->next_footnote_index;
         if(ctx->footnote_order != NULL)
-            ctx->footnote_order[def->index - 1] = def;
+            ctx->footnote_order[def->index - 1] = (unsigned) def_index;
     }
     def->ref_count++;
 
@@ -3909,18 +3918,21 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
 /* Try to resolve a bracket pair as a CommonMark link or image.
  * Returns -1 on error, 0 otherwise. */
 static int
-md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                         int opener_index, int closer_index,
-                        MD_MARK* opener, MD_MARK* closer,
-                        MD_MARK* next_opener, MD_MARK* next_closer,
+                        int next_opener_i, int next_closer_i,
                         int* p_next_index,
                         OFF* last_link_beg, OFF* last_link_end,
                         OFF* last_img_beg, OFF* last_img_end)
 {
+    MD_MARK* opener = &MARKS[opener_index];
+    MD_MARK* closer = &MARKS[closer_index];
+    MD_MARK* _Nullable next_opener = (next_opener_i >= 0 ? &MARKS[next_opener_i] : NULL);
+    MD_MARK* _Nullable next_closer = (next_closer_i >= 0 ? &MARKS[next_closer_i] : NULL);
     MD_LINK_ATTR attr;
     int is_link = false;
 
-    if(next_opener != NULL  &&  next_opener->beg == closer->end) {
+    if(next_opener != NULL  &&  next_closer != NULL  &&  next_opener->beg == closer->end) {
         if(next_closer->beg > closer->end + 1) {
             /* Might be full reference link. */
             if(!(next_opener->flags & MD_MARK_BRACKET_HASNESTED))
@@ -3935,17 +3947,20 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             return -1;
 
         if(is_link) {
+            closer = &MARKS[closer_index];
+            next_opener = &MARKS[next_opener_i];
+            next_closer = &MARKS[next_closer_i];
             /* Eat the 2nd "[...]". */
             closer->end = next_closer->end;
 
             /* Do not analyze the label as a standalone link in the next
              * iteration. */
-            *p_next_index = ctx->marks[*p_next_index].next;
+            *p_next_index = MARKS[*p_next_index].next;
 
             /* The consumed label cannot participate in inline span
              * resolution. */
-            md_disable_marks(ctx, (int) (next_opener - ctx->marks),
-                             (int) (next_closer - ctx->marks) + 1);
+            md_disable_marks(ctx, (int) (next_opener - MARKS),
+                             (int) (next_closer - MARKS) + 1);
         }
     } else {
         if(closer->end < ctx->size  &&  CH(closer->end) == _T('(')) {
@@ -3956,20 +3971,20 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             is_link = md_is_inline_link_spec(ctx, lines, n_lines, closer->end, &inline_link_end, &attr);
             if(is_link < 0)
                 return -1;
+            opener = &MARKS[opener_index];
+            closer = &MARKS[closer_index];
 
             /* Check the closing ')' is not inside an already resolved range
              * (i.e. a range with a higher priority), e.g. a code span. */
             if(is_link) {
                 while(following_mark_index < ctx->n_marks) {
-                    MD_MARK* mark = &ctx->marks[following_mark_index];
+                    MD_MARK* mark = &MARKS[following_mark_index];
 
                     if(mark->beg >= inline_link_end)
                         break;
                     if((mark->flags & (MD_MARK_OPENER | MD_MARK_RESOLVED)) == (MD_MARK_OPENER | MD_MARK_RESOLVED)) {
-                        if(ctx->marks[mark->next].beg >= inline_link_end) {
+                        if(MARKS[mark->next].beg >= inline_link_end) {
                             /* Cancel the link status. */
-                            if(attr.title_needs_free)
-                                free(attr.title);
                             is_link = false;
                             break;
                         }
@@ -3987,6 +4002,8 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                 md_disable_marks(ctx, closer_index+1, following_mark_index);
             }
         }
+        opener = &MARKS[opener_index];
+        closer = &MARKS[closer_index];
 
         if(!is_link) {
             /* Might be collapsed reference link. */
@@ -3997,6 +4014,9 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         }
     }
 
+    opener = &MARKS[opener_index];
+    closer = &MARKS[closer_index];
+
     if(is_link) {
         /* Resolve the brackets as a link. */
         opener->flags |= MD_MARK_OPENER | MD_MARK_RESOLVED;
@@ -4004,16 +4024,14 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 
         /* If it is a link, we store the destination and title in the two
          * dummy marks after the opener. */
-        MD_ASSERT(ctx->marks[opener_index+1].ch == _T('D'));
-        ctx->marks[opener_index+1].beg = attr.dest_beg;
-        ctx->marks[opener_index+1].end = attr.dest_end;
+        MD_ASSERT(MARKS[opener_index+1].ch == _T('D'));
+        MARKS[opener_index+1].beg = attr.dest_beg;
+        MARKS[opener_index+1].end = attr.dest_end;
 
-        MD_ASSERT(ctx->marks[opener_index+2].ch == _T('D'));
-        md_mark_store_ptr(ctx, opener_index+2, attr.title);
-        /* The title might or might not have been allocated for us. */
-        if(attr.title_needs_free)
-            md_mark_stack_push(ctx, &ctx->ptr_stack, opener_index+2);
-        ctx->marks[opener_index+2].prev = attr.title_size;
+        MD_ASSERT(MARKS[opener_index+2].ch == _T('D'));
+        MARKS[opener_index+2].beg = attr.title_off;
+        MARKS[opener_index+2].end = attr.title_in_pool;
+        MARKS[opener_index+2].prev = attr.title_size;
 
         if(opener->ch == _T('[')) {
             *last_link_beg = opener->beg;
@@ -4024,6 +4042,8 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         }
 
         md_analyze_link_contents(ctx, lines, n_lines, opener_index+1, closer_index);
+        opener = &MARKS[opener_index];
+        closer = &MARKS[closer_index];
 
         /* If the link text is formed by nothing but permissive autolink,
          * suppress the autolink.
@@ -4041,9 +4061,9 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             if((first_nested->flags & MD_MARK_RESOLVED)  &&
                first_nested->beg == opener->end  &&
                ISANYOF_(first_nested->ch, _T("@:."))  &&
-               ctx->marks[first_nested->next].end == closer->beg)
+               MARKS[first_nested->next].end == closer->beg)
             {
-                MD_MARK* last_nested = &ctx->marks[first_nested->next];
+                MD_MARK* last_nested = &MARKS[first_nested->next];
 
                 first_nested->ch = _T('D');
                 first_nested->flags &= ~MD_MARK_RESOLVED;
@@ -4058,7 +4078,7 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 
 /* Resolve bracket pairs as links, wiki links, or (in a 2nd pass) footnotes. */
 static int
-md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
+md_resolve_brackets(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
     int closer_index = ctx->unresolved_link_head;
     OFF last_link_beg = 0;
@@ -4070,12 +4090,13 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     /* Note we here analyze from inner to outer as the marks are ordered
      * by closer->beg. */
     while(closer_index >= 0) {
-        MD_MARK* closer = &ctx->marks[closer_index];
+        MD_MARK* closer = &MARKS[closer_index];
         int opener_index = md_bracket_opener(ctx, closer->prev);
         MD_MARK* opener;
         int next_index = closer->next;
         MD_MARK* next_opener;
         MD_MARK* next_closer;
+        int next_opener_i = -1;
 
         if(closer->ch == _T('D')  ||  opener_index < 0) {
             /* We could have this disabled in previous iterations, and
@@ -4084,17 +4105,18 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
             continue;
         }
 
-        opener = &ctx->marks[opener_index];
+        opener = &MARKS[opener_index];
         opener->next = closer_index;
         closer->prev = opener_index;
-        ctx->marks[opener_index+1].flags |= MD_MARK_DUMMY_BRACKET_CONSUMED;
+        MARKS[opener_index+1].flags |= MD_MARK_DUMMY_BRACKET_CONSUMED;
 
         if(next_index >= 0) {
             int next_opener_index;
-            next_closer = &ctx->marks[next_index];
+            next_closer = &MARKS[next_index];
             next_opener_index = md_bracket_opener(ctx, next_closer->prev);
             next_opener = (next_opener_index >= 0 && next_closer->ch != _T('D'))
-                        ? &ctx->marks[next_opener_index] : NULL;
+                        ? &MARKS[next_opener_index] : NULL;
+            next_opener_i = (next_opener != NULL ? next_opener_index : -1);
         } else {
             next_opener = NULL;
             next_closer = NULL;
@@ -4117,15 +4139,19 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
             continue;
         }
 
-        ret = md_resolve_bracket_footnote(ctx, opener, closer,
+        ret = md_resolve_bracket_footnote(ctx, opener_index,
                         &last_link_beg, &last_link_end, &closer_index);
         if(ret < 0)
             return -1;
         if(ret > 0)
             continue;
+        opener = &MARKS[opener_index];
+        closer = &MARKS[closer_index];
+        next_opener = (next_opener_i >= 0 ? &MARKS[next_opener_i] : NULL);
+        next_closer = (next_index >= 0 ? &MARKS[next_index] : NULL);
 
         ret = md_resolve_bracket_wikilink(ctx, lines, n_lines, opener_index, closer_index,
-                        opener, closer, next_opener, next_closer,
+                        next_opener_i, next_index,
                         &last_link_beg, &last_link_end, &closer_index);
         if(ret < 0)
             return -1;
@@ -4133,7 +4159,7 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
             continue;
 
         ret = md_resolve_bracket_link(ctx, lines, n_lines, opener_index, closer_index,
-                        opener, closer, next_opener, next_closer, &next_index,
+                        next_opener_i, next_index, &next_index,
                         &last_link_beg, &last_link_end, &last_img_beg, &last_img_end);
         if(ret < 0)
             return -1;
@@ -4149,7 +4175,7 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 static void
 md_analyze_entity(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* opener = &ctx->marks[mark_index];
+    MD_MARK* opener = &MARKS[mark_index];
     MD_MARK* closer;
     OFF off;
 
@@ -4162,7 +4188,7 @@ md_analyze_entity(MD_CTX* ctx, int mark_index)
      */
     if(mark_index + 1 >= ctx->n_marks)
         return;
-    closer = &ctx->marks[mark_index+1];
+    closer = &MARKS[mark_index+1];
     if(closer->ch != ';')
         return;
 
@@ -4170,6 +4196,8 @@ md_analyze_entity(MD_CTX* ctx, int mark_index)
         MD_ASSERT(off == closer->end);
 
         md_resolve_range(ctx, mark_index, mark_index+1);
+        opener = &MARKS[mark_index];
+        closer = &MARKS[mark_index+1];
         opener->end = closer->end;
     }
 }
@@ -4177,7 +4205,7 @@ md_analyze_entity(MD_CTX* ctx, int mark_index)
 static void
 md_analyze_table_cell_boundary(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
 
     /* FIXME: With MD_FLAG_SPOILERS, we reserve double "||" for spoiler marks
      * (potentially inside the table). But is it worth it the incompatibility
@@ -4191,7 +4219,7 @@ md_analyze_table_cell_boundary(MD_CTX* ctx, int mark_index)
     if(ctx->table_cell_boundaries_head < 0)
         ctx->table_cell_boundaries_head = mark_index;
     else
-        ctx->marks[ctx->table_cell_boundaries_tail].next = mark_index;
+        MARKS[ctx->table_cell_boundaries_tail].next = mark_index;
     ctx->table_cell_boundaries_tail = mark_index;
     ctx->n_table_cell_boundaries += mark->end - mark->beg;
 }
@@ -4203,9 +4231,9 @@ md_analyze_table_cell_boundary(MD_CTX* ctx, int mark_index)
 static int
 md_split_emph_mark(MD_CTX* ctx, int mark_index, SZ n)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
     int new_mark_index = mark_index + (mark->end - mark->beg - n);
-    MD_MARK* dummy = &ctx->marks[new_mark_index];
+    MD_MARK* dummy = &MARKS[new_mark_index];
 
     MD_ASSERT(mark->end - mark->beg > n);
     MD_ASSERT(dummy->ch == 'D');
@@ -4220,13 +4248,13 @@ md_split_emph_mark(MD_CTX* ctx, int mark_index, SZ n)
 static void
 md_analyze_emph(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
 
     /* If we can be a closer, try to resolve with the preceding opener. */
     if(mark->flags & MD_MARK_POTENTIAL_CLOSER) {
         MD_MARK* opener = NULL;
         int opener_index = 0;
-        MD_MARKSTACK* opener_stacks[6];
+        int opener_stacks[6];
         int i, n_opener_stacks;
         unsigned flags = mark->flags;
 
@@ -4246,9 +4274,9 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
 
         /* Opener is the most recent mark from the allowed stacks. */
         for(i = 0; i < n_opener_stacks; i++) {
-            if(opener_stacks[i]->top >= 0) {
-                int m_index = opener_stacks[i]->top;
-                MD_MARK* m = &ctx->marks[m_index];
+            if(ctx->opener_stacks[opener_stacks[i]].top >= 0) {
+                int m_index = ctx->opener_stacks[opener_stacks[i]].top;
+                MD_MARK* m = &MARKS[m_index];
 
                 if(opener == NULL  ||  m->end > opener->end) {
                     opener_index = m_index;
@@ -4261,7 +4289,7 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
         if(opener != NULL) {
             SZ opener_size = opener->end - opener->beg;
             SZ closer_size = mark->end - mark->beg;
-            MD_MARKSTACK* stack = md_opener_stack(ctx, opener_index);
+            int stack = md_opener_stack(ctx, opener_index);
 
             if(opener_size > closer_size) {
                 opener_index = md_split_emph_mark(ctx, opener_index, closer_size);
@@ -4284,11 +4312,11 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
 static void
 md_analyze_generic(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
-    MD_MARKSTACK* stack = md_opener_stack(ctx, mark_index);
+    MD_MARK* mark = &MARKS[mark_index];
+    int stack = md_opener_stack(ctx, mark_index);
 
-    if((mark->flags & MD_MARK_POTENTIAL_CLOSER)  &&  stack->top >= 0) {
-        int opener_index = stack->top;
+    if((mark->flags & MD_MARK_POTENTIAL_CLOSER)  &&  ctx->opener_stacks[stack].top >= 0) {
+        int opener_index = ctx->opener_stacks[stack].top;
 
         md_pop_openers(ctx, opener_index);
         md_resolve_range(ctx, opener_index, mark_index);
@@ -4302,11 +4330,11 @@ md_analyze_generic(MD_CTX* ctx, int mark_index)
 static void
 md_analyze_dollar(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* mark = &ctx->marks[mark_index];
+    MD_MARK* mark = &MARKS[mark_index];
 
     if((mark->flags & MD_MARK_POTENTIAL_CLOSER)  &&  DOLLAR_OPENERS.top >= 0) {
         /* If the potential closer has a non-matching number of $, discard */
-        MD_MARK* opener = &ctx->marks[DOLLAR_OPENERS.top];
+        MD_MARK* opener = &MARKS[DOLLAR_OPENERS.top];
         int opener_index = DOLLAR_OPENERS.top;
         MD_MARK* closer = mark;
         int closer_index = mark_index;
@@ -4325,68 +4353,63 @@ md_analyze_dollar(MD_CTX* ctx, int mark_index)
     }
 
     if(mark->flags & MD_MARK_POTENTIAL_OPENER)
-        md_mark_stack_push(ctx, &DOLLAR_OPENERS, mark_index);
+        md_mark_stack_push(ctx, DOLLAR_OPENERS_IDX, mark_index);
 }
 
-static MD_MARK*
-md_scan_left_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MARK** p_cursor)
+static MD_MARK* _Nullable
+md_scan_left_for_resolved_mark(const MD_CTX* ctx, OFF off, int* p_cursor)
 {
-    MD_MARK* mark;
+    int i;
 
-    for(mark = mark_from; mark >= ctx->marks; mark--) {
+    for(i = *p_cursor; i >= 0; i--) {
+        MD_MARK* mark = &MARKS[i];
+
         if(mark->ch == 'D'  ||  mark->beg > off)
             continue;
         if(mark->beg <= off  &&  off < mark->end  &&  (mark->flags & MD_MARK_RESOLVED)) {
-            if(p_cursor != NULL)
-                *p_cursor = mark;
+            *p_cursor = i;
             return mark;
         }
         if(mark->end <= off)
             break;
     }
 
-    if(p_cursor != NULL)
-        *p_cursor = mark;
+    *p_cursor = i;
     return NULL;
 }
 
-static MD_MARK*
-md_scan_right_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MARK** p_cursor)
+static MD_MARK* _Nullable
+md_scan_right_for_resolved_mark(const MD_CTX* ctx, OFF off, int* p_cursor)
 {
-    MD_MARK* mark;
+    int i;
 
-    for(mark = mark_from; mark < ctx->marks + ctx->n_marks; mark++) {
+    for(i = *p_cursor; i < ctx->n_marks; i++) {
+        MD_MARK* mark = &MARKS[i];
+
         if(mark->ch == 'D'  ||  mark->end <= off)
             continue;
         if(mark->beg <= off  &&  off < mark->end  &&  (mark->flags & MD_MARK_RESOLVED)) {
-            if(p_cursor != NULL)
-                *p_cursor = mark;
+            *p_cursor = i;
             return mark;
         }
         if(mark->beg > off)
             break;
     }
 
-    if(p_cursor != NULL)
-        *p_cursor = mark;
+    *p_cursor = i;
     return NULL;
 }
 
 static int
-md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end,
-            int scan_backwards, MD_CHAR component_delim, const MD_CHAR* word_extra,
-            const MD_CHAR* word_delims, MD_MARK** p_cursor)
+md_analyze_permissive_autolink_segment(const MD_CTX* ctx, OFF off, OFF end, OFF* p_end,
+            int scan_backwards, MD_CHAR component_delim, const MD_CHAR* __null_terminated word_extra,
+            const MD_CHAR* __null_terminated word_delims, int* p_cursor)
 {
     int n_components = 0;
     int n_open_brackets = 0;
     bool seen_word_delim = true;
     bool seen_component_delim = true;
     OFF component_beg = off;
-
-    if(word_extra == NULL)
-        word_extra = _T("");
-    if(word_delims == NULL)
-        word_delims = _T("");
 
     while(off != end) {
         if(scan_backwards)
@@ -4395,8 +4418,8 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
         /* Only accept extra and delimiter characters if they're not part of a
          * resolved mark. */
         if(!ISALNUM(off)  &&  !ISWHITESPACE(off)) {
-            if((!scan_backwards && md_scan_right_for_resolved_mark(ctx, *p_cursor, off, p_cursor) != NULL)  ||
-               (scan_backwards && md_scan_left_for_resolved_mark(ctx, *p_cursor, off, p_cursor) != NULL)) {
+            if((!scan_backwards && md_scan_right_for_resolved_mark(ctx, off, p_cursor) != NULL)  ||
+               (scan_backwards && md_scan_left_for_resolved_mark(ctx, off, p_cursor) != NULL)) {
                 if(scan_backwards)
                     off++;
                 break;
@@ -4458,14 +4481,14 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
 static void
 md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 {
-    MD_MARK* opener = &ctx->marks[mark_index];
-    MD_MARK* closer = &ctx->marks[mark_index + 1];  /* The dummy. */
+    MD_MARK* opener = &MARKS[mark_index];
+    MD_MARK* closer = &MARKS[mark_index + 1];  /* The dummy. */
     OFF line_beg = closer->beg;     /* md_collect_mark() sets this for us */
     OFF line_end = closer->end;     /* ditto */
     OFF beg = opener->beg;
     OFF end = opener->end;
-    MD_MARK* left_cursor = opener;
-    MD_MARK* right_cursor = opener;
+    int left_cursor = mark_index;
+    int right_cursor = mark_index;
     bool tail_trimmed = false;
 
     MD_ASSERT(closer->ch == 'D');
@@ -4474,7 +4497,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
     if(opener->ch == '@') {
         MD_ASSERT(CH(opener->beg) == _T('@'));
         if(md_analyze_permissive_autolink_segment(ctx, beg, line_beg, &beg, true,
-                _T('\0'), NULL, _T(".-_+"), &left_cursor) < 1)
+                _T('\0'), _T(""), _T(".-_+"), &left_cursor) < 1)
             return;
 
         /* Swallow optional "mailto:" or "xmpp:" before it. */
@@ -4491,7 +4514,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
     if(beg > line_beg  &&  !ISUNICODEWHITESPACEBEFORE(beg)  &&  !ISANYOF(beg-1, _T("({["))) {
         MD_MARK* mark;
 
-        mark = md_scan_left_for_resolved_mark(ctx, left_cursor, beg-1, &left_cursor);
+        mark = md_scan_left_for_resolved_mark(ctx, beg-1, &left_cursor);
         if(mark == NULL  ||  !(mark->flags & MD_MARK_OPENER))
             return;
     }
@@ -4500,7 +4523,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
      * a single component is enough (e.g. "http://localhost"); WWW and e-mail
      * autolinks require at least two components delimited with a dot. */
     if(md_analyze_permissive_autolink_segment(ctx, end, line_end, &end, false,
-            _T('.'), NULL, _T("-_"), &right_cursor) < (opener->ch == ':' ? 1 : 2))
+            _T('.'), _T(""), _T("-_"), &right_cursor) < (opener->ch == ':' ? 1 : 2))
         return;
 
     if(opener->ch != '@') {
@@ -4527,7 +4550,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         int n_close_brackets = 0;
         int n_open_braces = 0;
         int n_close_braces = 0;
-        MD_MARK* cursor;
+        int cursor;
 
         /* Scan a continuous URL tail, stopping at whitespace or '<'.
          * Keep the mark check so URLs cannot cross resolved Markdown syntax. */
@@ -4544,7 +4567,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
             }
 
             if(!ISALNUM(off)) {
-                MD_MARK* mark = md_scan_right_for_resolved_mark(ctx, right_cursor, off, &right_cursor);
+                MD_MARK* mark = md_scan_right_for_resolved_mark(ctx, off, &right_cursor);
 
                 if(mark != NULL) {
                     /* An entity reference or a backslash escape is not a span
@@ -4580,12 +4603,12 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
          * such marks. */
         cursor = right_cursor;
         while(off > tail_beg) {
-            MD_MARK* mark = md_scan_left_for_resolved_mark(ctx, cursor, off-1, &cursor);
+            MD_MARK* mark = md_scan_left_for_resolved_mark(ctx, off-1, &cursor);
             bool is_terminal_punct = ISANYOF(off-1, _T("?!.,:;*_~'\""));
 
             if(mark != NULL) {
                 if(mark->ch == _T(';'))
-                    mark = &ctx->marks[mark->prev];     /* The '&' covers the whole entity. */
+                    mark = &MARKS[mark->prev];     /* The '&' covers the whole entity. */
                 if(mark->ch == _T('&')  ||  is_terminal_punct)
                     off = mark->beg;
                 else
@@ -4617,7 +4640,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
             !(opener->ch != '@' && ISANYOF(end, _T(":*_~'\"<")))) {
         MD_MARK* mark;
 
-        mark = md_scan_right_for_resolved_mark(ctx, right_cursor, end, &right_cursor);
+        mark = md_scan_right_for_resolved_mark(ctx, end, &right_cursor);
         if(mark == NULL  ||  !(mark->flags & MD_MARK_CLOSER)) {
             ctx->permissive_autolink_tail_horizon = end;
             return;
@@ -4636,8 +4659,9 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 #define MD_ANALYZE_NOSKIP_EMPH  0x01
 
 static inline void
-md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
-                 int mark_beg, int mark_end, const CHAR* mark_chars, const CHAR* noskip_mark_chars)
+md_analyze_marks(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
+                 int mark_beg, int mark_end, const CHAR* __null_terminated mark_chars _Noescape,
+                 const CHAR* __null_terminated _Nullable noskip_mark_chars _Noescape)
 {
     int i = mark_beg;
     OFF last_end = lines[0].beg;
@@ -4646,7 +4670,7 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     MD_UNUSED(n_lines);
 
     while(i < mark_end) {
-        MD_MARK* mark = &ctx->marks[i];
+        MD_MARK* mark = &MARKS[i];
 
         /* Skip resolved spans. */
         if(mark->flags & MD_MARK_RESOLVED) {
@@ -4697,9 +4721,11 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             case '+':   md_analyze_generic(ctx, i); break;
         }
 
+        mark = &MARKS[i];
+
         if(mark->flags & MD_MARK_RESOLVED) {
             if(mark->flags & MD_MARK_OPENER)
-                last_end = ctx->marks[mark->next].end;
+                last_end = MARKS[mark->next].end;
             else
                 last_end = mark->end;
         }
@@ -4710,7 +4736,7 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 
 /* Analyze marks (build ctx->marks). */
 static int
-md_analyze_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_mode)
+md_analyze_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines, int table_mode)
 {
     int i;
     int ret;
@@ -4733,7 +4759,7 @@ md_analyze_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table
         MD_ASSERT(n_lines == 1);
         ctx->n_table_cell_boundaries = 0;
         for(i = 0; i < ctx->n_marks; i++) {
-            if(!(ctx->marks[i].flags & MD_MARK_RESOLVED)  &&  ctx->marks[i].ch == '|')
+            if(!(MARKS[i].flags & MD_MARK_RESOLVED)  &&  MARKS[i].ch == '|')
                 md_analyze_table_cell_boundary(ctx, i);
         }
         return ret;
@@ -4747,7 +4773,7 @@ abort:
 }
 
 static void
-md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
+md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
                          int mark_beg, int mark_end)
 {
     int i;
@@ -4793,10 +4819,22 @@ md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         ctx->opener_stacks[i].top = -1;
 }
 
+/* Details which hold pointers become the callbacks' void* here. md4c.h
+ * says a callback reads the detail as the struct of its type, during the
+ * call. */
+#define MD_DETAIL_FN(name, type)                                            \
+    __unsafe static void* name(type* det) { return det; }
+MD_DETAIL_FN(md_detail_a, MD_SPAN_A_DETAIL)
+MD_DETAIL_FN(md_detail_wikilink, MD_SPAN_WIKILINK_DETAIL)
+MD_DETAIL_FN(md_detail_footnote_ref, MD_SPAN_FOOTNOTE_REF_DETAIL)
+MD_DETAIL_FN(md_detail_footnote_def, MD_BLOCK_FOOTNOTE_DEF_DETAIL)
+MD_DETAIL_FN(md_detail_code, MD_BLOCK_CODE_DETAIL)
+MD_DETAIL_FN(md_detail_admonition, MD_BLOCK_ADMONITION_DETAIL)
+
 static int
-md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
-                      const CHAR* dest, SZ dest_size, int is_autolink,
-                      const CHAR* title, SZ title_size)
+md_enter_leave_span_a(const MD_CTX* ctx, int enter, MD_SPANTYPE type,
+                      const CHAR* _Nullable __counted_by_or_null(dest_size) dest, SZ dest_size, int is_autolink,
+                      const CHAR* _Nullable __counted_by_or_null(title_size) title, SZ title_size)
 {
     MD_ATTRIBUTE_BUILD href_build = { 0 };
     MD_ATTRIBUTE_BUILD title_build = { 0 };
@@ -4805,16 +4843,15 @@ md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
 
     /* Note we here rely on fact that MD_SPAN_A_DETAIL and
      * MD_SPAN_IMG_DETAIL are binary-compatible. */
-    memset(&det, 0, sizeof(MD_SPAN_A_DETAIL));
     MD_CHECK(md_build_attribute(ctx, dest, dest_size,
                     (is_autolink ? MD_BUILD_ATTR_NO_ESCAPES : 0),
                     &det.href, &href_build));
     MD_CHECK(md_build_attribute(ctx, title, title_size, 0, &det.title, &title_build));
     det.is_autolink = is_autolink;
     if(enter)
-        MD_ENTER_SPAN(type, &det);
+        MD_ENTER_SPAN(type, md_detail_a(&det));
     else
-        MD_LEAVE_SPAN(type, &det);
+        MD_LEAVE_SPAN(type, md_detail_a(&det));
 
 abort:
     md_free_attribute(ctx, &href_build);
@@ -4823,19 +4860,18 @@ abort:
 }
 
 static int
-md_enter_leave_span_wikilink(MD_CTX* ctx, int enter, const CHAR* target, SZ target_size)
+md_enter_leave_span_wikilink(const MD_CTX* ctx, int enter, const CHAR* __counted_by(target_size) target, SZ target_size)
 {
     MD_ATTRIBUTE_BUILD target_build = { 0 };
     MD_SPAN_WIKILINK_DETAIL det;
     int ret = 0;
 
-    memset(&det, 0, sizeof(MD_SPAN_WIKILINK_DETAIL));
     MD_CHECK(md_build_attribute(ctx, target, target_size, 0, &det.target, &target_build));
 
     if (enter)
-        MD_ENTER_SPAN(MD_SPAN_WIKILINK, &det);
+        MD_ENTER_SPAN(MD_SPAN_WIKILINK, md_detail_wikilink(&det));
     else
-        MD_LEAVE_SPAN(MD_SPAN_WIKILINK, &det);
+        MD_LEAVE_SPAN(MD_SPAN_WIKILINK, md_detail_wikilink(&det));
 
 abort:
     md_free_attribute(ctx, &target_build);
@@ -4843,21 +4879,20 @@ abort:
 }
 
 static int
-md_enter_leave_span_footnote_ref(MD_CTX* ctx, unsigned int id,
-                                 unsigned int ref_id, const CHAR* label, SZ label_size)
+md_enter_leave_span_footnote_ref(const MD_CTX* ctx, unsigned int id,
+                                 unsigned int ref_id, const CHAR* __counted_by(label_size) label, SZ label_size)
 {
     MD_ATTRIBUTE_BUILD label_build = { 0 };
     MD_SPAN_FOOTNOTE_REF_DETAIL det;
     int ret = 0;
 
-    memset(&det, 0, sizeof(MD_SPAN_FOOTNOTE_REF_DETAIL));
     det.id = id;
     det.ref_id = ref_id;
     MD_CHECK(md_build_attribute(ctx, label, label_size, 0,
                                 &det.label, &label_build));
 
-    MD_ENTER_SPAN(MD_SPAN_FOOTNOTE_REF, &det);
-    MD_LEAVE_SPAN(MD_SPAN_FOOTNOTE_REF, &det);
+    MD_ENTER_SPAN(MD_SPAN_FOOTNOTE_REF, md_detail_footnote_ref(&det));
+    MD_LEAVE_SPAN(MD_SPAN_FOOTNOTE_REF, md_detail_footnote_ref(&det));
 
 abort:
     md_free_attribute(ctx, &label_build);
@@ -4867,7 +4902,7 @@ abort:
 
 /* Render the output, accordingly to the analyzed ctx->marks. */
 static int
-md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
+md_process_inlines(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
     MD_TEXTTYPE text_type;
     const MD_LINE* line = lines;
@@ -4882,7 +4917,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
      * mark,  the dummy last one after the end of the latest line we actually
      * never really reach. This saves us of a lot of special checks and cases
      * in this function. */
-    mark = ctx->marks;
+    mark = MARKS;
     while(!(mark->flags & MD_MARK_RESOLVED))
         mark++;
 
@@ -5021,8 +5056,8 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                 case '!':
                 case ']':
                 {
-                    const MD_MARK* opener = (mark->ch != ']' ? mark : &ctx->marks[mark->prev]);
-                    const MD_MARK* closer = &ctx->marks[opener->next];
+                    const MD_MARK* opener = (mark->ch != ']' ? mark : &MARKS[mark->prev]);
+                    const MD_MARK* closer = &MARKS[opener->next];
                     const MD_MARK* dest_mark;
                     const MD_MARK* title_mark;
 
@@ -5030,7 +5065,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                      * Only the opener is ever processed here; the closer mark
                      * is guaranteed to be skipped by the off-advance below. */
                     if(opener->flags & MD_MARK_BRACKET_FOOTNOTEREF) {
-                        MD_MARK* index_mark = (MD_MARK*) opener + 1;
+                        MD_MARK* index_mark = &MARKS[(opener - MARKS) + 1];
                         MD_ASSERT(mark->ch != ']');
                         MD_ASSERT(index_mark->ch == 'D');
                         MD_CHECK(md_enter_leave_span_footnote_ref(ctx,
@@ -5071,7 +5106,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     MD_CHECK(md_enter_leave_span_a(ctx, (mark->ch != ']'),
                                 (opener->ch == '!' ? MD_SPAN_IMG : MD_SPAN_A),
                                 STR(dest_mark->beg), dest_mark->end - dest_mark->beg, false,
-                                md_mark_get_ptr(ctx, (int)(title_mark - ctx->marks)),
+                                md_str(ctx, title_mark->end, title_mark->beg, title_mark->prev),
 								title_mark->prev));
 
                     /* link/image closer may span multiple lines. */
@@ -5100,14 +5135,14 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                 case ':':       /* Permissive URL autolink. */
                 case '.':       /* Permissive WWW autolink. */
                 {
-                    MD_MARK* opener = ((mark->flags & MD_MARK_OPENER) ? mark : &ctx->marks[mark->prev]);
-                    MD_MARK* closer = &ctx->marks[opener->next];
+                    MD_MARK* opener = ((mark->flags & MD_MARK_OPENER) ? mark : &MARKS[mark->prev]);
+                    MD_MARK* closer = &MARKS[opener->next];
                     const CHAR* dest = STR(opener->end);
                     SZ dest_size = closer->beg - opener->end;
 
                     /* For permissive auto-links we do not know closer mark
                      * position at the time of md_collect_marks(), therefore
-                     * it can be out-of-order in ctx->marks[].
+                     * it can be out-of-order in MARKS[].
                      *
                      * With this flag, we make sure that we output the closer
                      * only if we processed the opener. */
@@ -5117,13 +5152,36 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     if(opener->ch == '.' ||
                         (ISANYOF2_(opener->ch, _T('@'), _T('<')) && (opener->flags & MD_MARK_AUTOLINK_MISSING_MAILTO)))
                     {
-                        dest_size += 7;
-                        MD_TEMP_BUFFER(dest_size * sizeof(CHAR));
-                        memcpy(ctx->buffer,
-                                (opener->ch == '.' ? _T("http://") : _T("mailto:")),
-                                7 * sizeof(CHAR));
-                        memcpy(ctx->buffer + 7, dest, (dest_size-7) * sizeof(CHAR));
-                        dest = ctx->buffer;
+                        SZ old_size;
+                        SZ buffer_size = 0;
+                        CHAR* _Owned _Nullable __sized_by_or_null(buffer_size) buffer = NULL;
+                        int mark_i = (int) (mark - MARKS);
+                        int is_www = (opener->ch == '.');
+                        int is_valid = (closer->flags & MD_MARK_VALIDPERMISSIVEAUTOLINK);
+                        int is_enter = (mark->flags & MD_MARK_OPENER);
+
+                        MD_TEMP_BUFFER((dest_size + 7) * sizeof(CHAR));
+                        /* The callback gets the buffer while ctx changes: move
+                         * it out of ctx meanwhile. */
+                        old_size = ctx->alloc_buffer;
+                        _Set(buffer, buffer_size, _Take(ctx->buffer), old_size);
+                        if(buffer == NULL) {
+                            ret = -1;
+                            goto abort;
+                        }
+                        if(is_www)
+                            memcpy(buffer, _T("http://"), 7 * sizeof(CHAR));
+                        else
+                            memcpy(buffer, _T("mailto:"), 7 * sizeof(CHAR));
+                        memcpy(buffer + 7, dest, dest_size * sizeof(CHAR));
+                        if(is_valid)
+                            ret = md_enter_leave_span_a(ctx, is_enter,
+                                        MD_SPAN_A, buffer, dest_size + 7, true, NULL, 0);
+                        _Set(ctx->buffer, ctx->alloc_buffer, buffer, old_size);
+                        if(ret != 0)
+                            goto abort;
+                        mark = &MARKS[mark_i];
+                        break;
                     }
 
                     if(closer->flags & MD_MARK_VALIDPERMISSIVEAUTOLINK)
@@ -5222,7 +5280,7 @@ abort:
  ***************************/
 
 static void
-md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* align, int n_align)
+md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* __counted_by(n_align) align, int n_align)
 {
     static const MD_ALIGN align_map[] = { MD_ALIGN_DEFAULT, MD_ALIGN_LEFT, MD_ALIGN_RIGHT, MD_ALIGN_CENTER };
     OFF off = beg;
@@ -5247,7 +5305,7 @@ md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* align, int n
 }
 
 /* Forward declaration. */
-static int md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines);
+static int md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines);
 
 static int
 md_process_table_cell(MD_CTX* ctx, MD_BLOCKTYPE cell_type, MD_ALIGN align, OFF beg, OFF end)
@@ -5275,10 +5333,10 @@ abort:
 
 static int
 md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
-                     const MD_ALIGN* align, int col_count)
+                     const MD_ALIGN* __counted_by(col_count) align, int col_count)
 {
     MD_LINE line;
-    OFF* cell_begs = NULL;
+    OFF* _Owned _Nullable cell_begs = NULL;
     int i, j, k, n;
     int ret = 0;
     MD_MARK* mark = NULL;
@@ -5291,9 +5349,9 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
     MD_CHECK(md_analyze_inlines(ctx, &line, 1, true));
 
     /* We have to remember the cell boundaries in local buffer because
-     * ctx->marks[] shall be reused during cell contents processing. */
+     * MARKS[] shall be reused during cell contents processing. */
     n = ctx->n_table_cell_boundaries + 2;
-    cell_begs = (OFF*) malloc(n * sizeof(OFF));
+    cell_begs = malloc(n * sizeof(OFF));
     if(cell_begs == NULL) {
         MD_LOG("malloc() failed.");
         ret = -1;
@@ -5303,10 +5361,10 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
 
     /* First cell of the row may or may not be started with '|'. */
     if(ctx->table_cell_boundaries_head < 0  ||
-       ctx->marks[ctx->table_cell_boundaries_head].beg > beg)
+       MARKS[ctx->table_cell_boundaries_head].beg > beg)
         cell_begs[j++] = beg;
-    for(i = ctx->table_cell_boundaries_head; i >= 0; i = ctx->marks[i].next) {
-        mark = &ctx->marks[i];
+    for(i = ctx->table_cell_boundaries_head; i >= 0; i = MARKS[i].next) {
+        mark = &MARKS[i];
         for(k = 0; k < (int)(mark->end - mark->beg); k++)
             cell_begs[j++] = mark->beg + k + 1;
     }
@@ -5333,9 +5391,9 @@ abort:
 }
 
 static int
-md_process_table_block_contents(MD_CTX* ctx, int col_count, const MD_LINE* lines, MD_SIZE n_lines)
+md_process_table_block_contents(MD_CTX* ctx, int col_count, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
-    MD_ALIGN* align;
+    MD_ALIGN* _Owned _Nullable align;
     MD_SIZE line_index;
     int ret = 0;
 
@@ -5416,27 +5474,97 @@ struct MD_CONTAINER_tag {
     OFF task_mark_off;
 };
 
+static inline MD_CONTAINER* __bidi_indexable
+md_containers(const MD_CTX* ctx)
+{
+    MD_CONTAINER* _Nullable containers = ctx->containers;
+    if(containers == NULL)
+        abort();
+    return containers;
+}
+#define CONTAINERS  md_containers(ctx)
+
+/* ctx->block_bytes holds records: each MD_BLOCK followed by its lines. */
+static inline char* __bidi_indexable
+md_record_at(MD_CTX* ctx, int byte_off)
+{
+    char* _Nullable bytes = ctx->block_bytes;
+    if(bytes == NULL)
+        abort();
+    return bytes + byte_off;
+}
+
+/* The casts below are the only ones from the block bytes: MD_BLOCK, MD_LINE
+ * and MD_VERBATIMLINE hold no pointers, every record starts at a multiple of
+ * 4 bytes from the malloc() result (all three are sized so), and the result
+ * keeps the bounds of the bytes. */
+__unsafe static inline MD_BLOCK*
+md_block_in(char* __bidi_indexable bytes, int byte_off)
+{
+    return (MD_BLOCK*) (bytes + byte_off);
+}
+
+__unsafe static inline MD_LINE*
+md_line_in(char* __bidi_indexable bytes)
+{
+    return (MD_LINE*) bytes;
+}
+
+__unsafe static inline MD_VERBATIMLINE*
+md_verbatim_line_in(char* __bidi_indexable bytes)
+{
+    return (MD_VERBATIMLINE*) bytes;
+}
+
+static inline MD_BLOCK*
+md_block_at(MD_CTX* ctx, int byte_off)
+{
+    return md_block_in(md_record_at(ctx, byte_off), 0);
+}
+
+#define CURRENT_BLOCK   md_block_at(ctx, ctx->current_block)
+
+/* The lines of the block at block_off in the given block bytes. */
+__unsafe static inline MD_LINE* __counted_by(n_lines)
+md_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
+{
+    return (MD_LINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
+}
+
+__unsafe static inline MD_VERBATIMLINE* __counted_by(n_lines)
+md_verbatim_lines_at(char* __bidi_indexable bytes, int block_off, MD_SIZE n_lines)
+{
+    return (MD_VERBATIMLINE* __bidi_indexable) (bytes + block_off + sizeof(MD_BLOCK));
+}
+
+static inline MD_LINE* __counted_by(n_lines)
+md_block_lines(MD_CTX* ctx, int block_off, MD_SIZE n_lines)
+{
+    char* _Nullable bytes = ctx->block_bytes;
+    if(bytes == NULL)
+        abort();
+    return md_lines_at(bytes, block_off, n_lines);
+}
+
 
 static int
-md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
+md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
-    int i;
+    SZ saved_n_pool = ctx->n_pool;
     int ret;
 
     MD_CHECK(md_analyze_inlines(ctx, lines, n_lines, false));
     MD_CHECK(md_process_inlines(ctx, lines, n_lines));
 
 abort:
-    /* Free any temporary memory blocks stored within some dummy marks. */
-    for(i = ctx->ptr_stack.top; i >= 0; i = ctx->marks[i].next)
-        free(md_mark_get_ptr(ctx, i));
-    ctx->ptr_stack.top = -1;
+    /* Drop link titles merged into the pool for this block. */
+    ctx->n_pool = saved_n_pool;
 
     return ret;
 }
 
 static int
-md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_VERBATIMLINE* lines, MD_SIZE n_lines)
+md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_VERBATIMLINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
     static const CHAR indent_chunk_str[] = _T("                ");
     static const SZ indent_chunk_size = SIZEOF_ARRAY(indent_chunk_str) - 1;
@@ -5470,7 +5598,7 @@ abort:
 }
 
 static int
-md_is_verbatim_line_blank(MD_CTX* ctx, const MD_VERBATIMLINE* line)
+md_is_verbatim_line_blank(const MD_CTX* ctx, const MD_VERBATIMLINE* line)
 {
     OFF off = line->beg;
 
@@ -5480,35 +5608,36 @@ md_is_verbatim_line_blank(MD_CTX* ctx, const MD_VERBATIMLINE* line)
 }
 
 static int
-md_process_code_block_contents(MD_CTX* ctx, int is_fenced, const MD_VERBATIMLINE* lines, MD_SIZE n_lines)
+md_process_code_block_contents(MD_CTX* ctx, int is_fenced, const MD_VERBATIMLINE* __counted_by(n_all_lines) all_lines, MD_SIZE n_all_lines)
 {
+    const MD_VERBATIMLINE* lines = all_lines;
+    MD_SIZE n_lines = n_all_lines;
+    MD_SIZE beg = 0;
+
     if(is_fenced) {
         /* Skip the first line in case of fenced code: It is the fence.
          * (Only the starting fence is present due to logic in md_analyze_line().) */
-        lines++;
-        n_lines--;
+        beg++;
     } else {
         /* Ignore blank lines at start/end of indented code block. */
-        while(n_lines > 0  &&  md_is_verbatim_line_blank(ctx, &lines[0])) {
-            lines++;
+        while(beg < n_lines  &&  md_is_verbatim_line_blank(ctx, &lines[beg]))
+            beg++;
+        while(beg < n_lines  &&  md_is_verbatim_line_blank(ctx, &lines[n_lines-1]))
             n_lines--;
-        }
-        while(n_lines > 0  &&  md_is_verbatim_line_blank(ctx, &lines[n_lines-1])) {
-            n_lines--;
-        }
     }
 
-    if(n_lines == 0)
+    if(beg >= n_lines)
         return 0;
+    lines += beg;
+    n_lines -= beg;
 
     return md_process_verbatim_block_contents(ctx, MD_TEXT_CODE, lines, n_lines);
 }
 
 static int
-md_setup_fenced_code_detail(MD_CTX* ctx, const MD_BLOCK* block, MD_BLOCK_CODE_DETAIL* det,
+md_setup_fenced_code_detail(MD_CTX* ctx, const MD_VERBATIMLINE* fence_line, MD_BLOCK_CODE_DETAIL* det,
                             MD_ATTRIBUTE_BUILD* info_build, MD_ATTRIBUTE_BUILD* lang_build)
 {
-    const MD_VERBATIMLINE* fence_line = (const MD_VERBATIMLINE*)(block + 1);
     OFF beg = fence_line->beg;
     OFF end = fence_line->end;
     OFF lang_end;
@@ -5542,14 +5671,16 @@ abort:
 }
 
 static int
-md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
+md_process_leaf_block(MD_CTX* ctx, char* __bidi_indexable bytes, int block_off)
 {
-    union {
+    MD_BLOCK* block = md_block_in(bytes, block_off);
+    struct {
         MD_BLOCK_H_DETAIL header;
         MD_BLOCK_CODE_DETAIL code;
         MD_BLOCK_TABLE_DETAIL table;
         MD_BLOCK_BLANK_DETAIL blank;
-    } det;
+    } det = { 0 };
+    void* __single detail;
     MD_ATTRIBUTE_BUILD info_build = { 0 };
     MD_ATTRIBUTE_BUILD lang_build = { 0 };
     int is_in_tight_list;
@@ -5564,7 +5695,7 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
         unsigned n_rows = block->n_lines;
 
         if(n_cols > 32  &&  n_rows > 4096 / n_cols) {
-            const MD_LINE* lines = (const MD_LINE*)(block + 1);
+            const MD_LINE* lines = md_lines_at(bytes, block_off, n_rows);
             SZ table_input_size = n_rows;
             unsigned i;
 
@@ -5581,12 +5712,11 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
         }
     }
 
-    memset(&det, 0, sizeof(det));
 
     if(ctx->n_containers == 0)
         is_in_tight_list = false;
     else
-        is_in_tight_list = !ctx->containers[ctx->n_containers-1].is_loose;
+        is_in_tight_list = !CONTAINERS[ctx->n_containers-1].is_loose;
 
     switch(block->type) {
         case MD_BLOCK_H:
@@ -5596,9 +5726,10 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
         case MD_BLOCK_CODE:
             /* For fenced code block, we may need to set the info string. */
             if(block->data != 0) {
-                memset(&det.code, 0, sizeof(MD_BLOCK_CODE_DETAIL));
                 clean_fence_code_detail = true;
-                MD_CHECK(md_setup_fenced_code_detail(ctx, block, &det.code, &info_build, &lang_build));
+                MD_CHECK(md_setup_fenced_code_detail(ctx,
+                            md_verbatim_lines_at(bytes, block_off, 1),
+                            &det.code, &info_build, &lang_build));
             }
             break;
 
@@ -5617,8 +5748,17 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
             break;
     }
 
+    /* Upstream passes a union of these; Safe C refuses a union holding
+     * pointers, so pass the member of the block's type. */
+    switch(block->type) {
+        case MD_BLOCK_CODE:     detail = md_detail_code(&det.code); break;
+        case MD_BLOCK_TABLE:    detail = &det.table; break;
+        case MD_BLOCK_BLANK:    detail = &det.blank; break;
+        default:                detail = &det.header; break;
+    }
+
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)
-        MD_ENTER_BLOCK(block->type, (void*) &det);
+        MD_ENTER_BLOCK(block->type, detail);
 
     /* Process the block contents accordingly to is type. */
     switch(block->type) {
@@ -5629,40 +5769,38 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
 
         case MD_BLOCK_CODE:
             MD_CHECK(md_process_code_block_contents(ctx, (block->data != 0),
-                            (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
+                            md_verbatim_lines_at(bytes, block_off, block->n_lines), block->n_lines));
             break;
 
         case MD_BLOCK_HTML:
             MD_CHECK(md_process_verbatim_block_contents(ctx, MD_TEXT_HTML,
-                            (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
+                            md_verbatim_lines_at(bytes, block_off, block->n_lines), block->n_lines));
             break;
 
         case MD_BLOCK_TABLE:
             MD_CHECK(md_process_table_block_contents(ctx, block->data,
-                            (const MD_LINE*)(block + 1), block->n_lines));
+                            md_lines_at(bytes, block_off, block->n_lines), block->n_lines));
             break;
 
         default:
             MD_CHECK(md_process_normal_block_contents(ctx,
-                            (const MD_LINE*)(block + 1), block->n_lines));
+                            md_lines_at(bytes, block_off, block->n_lines), block->n_lines));
             break;
     }
 
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)
-        MD_LEAVE_BLOCK(block->type, (void*) &det);
+        MD_LEAVE_BLOCK(block->type, detail);
 
 abort:
-    if(clean_fence_code_detail) {
-        md_free_attribute(ctx, &info_build);
-        md_free_attribute(ctx, &lang_build);
-    }
+    md_free_attribute(ctx, &info_build);
+    md_free_attribute(ctx, &lang_build);
     return ret;
 }
 
-static const MD_CHAR* MD_ADMONITION_TAGS[] = { _T("note"), _T("tip"), _T("important"), _T("warning"), _T("caution") };
+static const MD_CHAR* __null_terminated const MD_ADMONITION_TAGS[] = { _T("note"), _T("tip"), _T("important"), _T("warning"), _T("caution") };
 
 static int
-md_process_all_blocks(MD_CTX* ctx)
+md_process_blocks(MD_CTX* ctx, char* __bidi_indexable bytes)
 {
     MD_TEXTTYPE adm_substr_types[1] = { MD_TEXT_NORMAL };
     MD_OFFSET adm_substr_offsets[2];
@@ -5676,8 +5814,9 @@ md_process_all_blocks(MD_CTX* ctx)
     ctx->n_containers = 0;
 
     while(byte_off < ctx->n_block_bytes) {
-        MD_BLOCK* block = (MD_BLOCK*)((char*)ctx->block_bytes + byte_off);
-        union {
+        const MD_BLOCK* block = md_block_in(bytes, byte_off);
+        void* __single detail;
+        struct {
             MD_BLOCK_UL_DETAIL ul;
             MD_BLOCK_OL_DETAIL ol;
             MD_BLOCK_LI_DETAIL li;
@@ -5706,7 +5845,7 @@ md_process_all_blocks(MD_CTX* ctx)
                 adm_substr_offsets[0] = 0;
                 adm_substr_offsets[1] = (unsigned) md_strlen(MD_ADMONITION_TAGS[block->data]);
 
-                det.adm.type.text = MD_ADMONITION_TAGS[block->data];
+                det.adm.type.text = __null_terminated_to_indexable(MD_ADMONITION_TAGS[block->data]);
                 det.adm.type.size = adm_substr_offsets[1];
                 det.adm.type.substr_types = adm_substr_types;
                 det.adm.type.substr_offsets = adm_substr_offsets;
@@ -5717,9 +5856,16 @@ md_process_all_blocks(MD_CTX* ctx)
                 break;
         }
 
+        switch(block->type) {
+            case MD_BLOCK_OL:           detail = &det.ol; break;
+            case MD_BLOCK_LI:           detail = &det.li; break;
+            case MD_BLOCK_ADMONITION:   detail = md_detail_admonition(&det.adm); break;
+            default:                    detail = &det.ul; break;
+        }
+
         if(block->flags & MD_BLOCK_CONTAINER) {
             if(block->flags & MD_BLOCK_CONTAINER_CLOSER) {
-                MD_LEAVE_BLOCK(block->type, &det);
+                MD_LEAVE_BLOCK(block->type, detail);
 
                 if(block->type == MD_BLOCK_UL || block->type == MD_BLOCK_OL ||
                    block->type == MD_BLOCK_QUOTE || block->type == MD_BLOCK_ADMONITION)
@@ -5727,21 +5873,21 @@ md_process_all_blocks(MD_CTX* ctx)
             }
 
             if(block->flags & MD_BLOCK_CONTAINER_OPENER) {
-                MD_ENTER_BLOCK(block->type, &det);
+                MD_ENTER_BLOCK(block->type, detail);
 
                 if(block->type == MD_BLOCK_UL || block->type == MD_BLOCK_OL) {
-                    ctx->containers[ctx->n_containers].is_loose = (block->flags & MD_BLOCK_LOOSE_LIST) ? true : false;
+                    CONTAINERS[ctx->n_containers].is_loose = (block->flags & MD_BLOCK_LOOSE_LIST) ? true : false;
                     ctx->n_containers++;
                 } else if(block->type == MD_BLOCK_QUOTE  ||  block->type == MD_BLOCK_ADMONITION) {
                     /* This causes that any text in a block quote, even if
                      * nested inside a tight list item, is wrapped with
                      * <p>...</p>. */
-                    ctx->containers[ctx->n_containers].is_loose = true;
+                    CONTAINERS[ctx->n_containers].is_loose = true;
                     ctx->n_containers++;
                 }
             }
         } else {
-            MD_CHECK(md_process_leaf_block(ctx, block));
+            MD_CHECK(md_process_leaf_block(ctx, bytes, byte_off));
 
             if(block->type == MD_BLOCK_CODE || block->type == MD_BLOCK_HTML)
                 byte_off += block->n_lines * sizeof(MD_VERBATIMLINE);
@@ -5758,52 +5904,67 @@ abort:
     return ret;
 }
 
+static int
+md_process_all_blocks(MD_CTX* ctx)
+{
+    /* Processing changes ctx while it reads the lines, so move the block
+     * bytes out of ctx meanwhile. */
+    int old_alloc = ctx->alloc_block_bytes;
+    int alloc = 0;
+    char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
+    _Set(bytes, alloc, _Take(ctx->block_bytes), old_alloc);
+    int ret;
+
+    if(bytes == NULL)
+        return 0;
+    ret = md_process_blocks(ctx, bytes);
+    free(_Take(ctx->block_bytes));
+    _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, old_alloc);
+    return ret;
+}
+
 
 /************************************
  ***  Grouping Lines into Blocks  ***
  ************************************/
 
-static void*
+/* Returns the byte offset of the new record in ctx->block_bytes, or -1. */
+static int
 md_push_block_bytes(MD_CTX* ctx, int n_bytes)
 {
-    void* ptr;
+    int off;
 
     if(ctx->n_block_bytes + n_bytes > ctx->alloc_block_bytes) {
-        void* new_block_bytes;
-
-        ctx->alloc_block_bytes = (ctx->alloc_block_bytes > 0
+        int new_alloc = (ctx->alloc_block_bytes > 0
                 ? ctx->alloc_block_bytes + ctx->alloc_block_bytes / 2
                 : 512);
-        new_block_bytes = realloc(ctx->block_bytes, ctx->alloc_block_bytes);
+        char* _Owned _Nullable new_block_bytes =
+                    realloc(_Take(ctx->block_bytes), new_alloc);
         if(new_block_bytes == NULL) {
             MD_LOG("realloc() failed.");
-            return NULL;
+            return -1;
         }
 
-        /* Fix the ->current_block after the reallocation. */
-        if(ctx->current_block != NULL) {
-            OFF off_current_block = (OFF) ((char*) ctx->current_block - (char*) ctx->block_bytes);
-            ctx->current_block = (MD_BLOCK*) ((char*) new_block_bytes + off_current_block);
-        }
-
-        ctx->block_bytes = new_block_bytes;
+        _Set(ctx->block_bytes, ctx->alloc_block_bytes, new_block_bytes, new_alloc);
     }
 
-    ptr = (char*)ctx->block_bytes + ctx->n_block_bytes;
+    off = ctx->n_block_bytes;
     ctx->n_block_bytes += n_bytes;
-    return ptr;
+    return off;
 }
 
 static int
 md_start_new_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* line)
 {
     MD_BLOCK* block;
+    int block_off;
 
-    MD_ASSERT(ctx->current_block == NULL);
+    MD_ASSERT(ctx->current_block < 0);
 
-    block = (MD_BLOCK*) md_push_block_bytes(ctx, sizeof(MD_BLOCK));
-    if(block == NULL)
+    block_off = md_push_block_bytes(ctx, sizeof(MD_BLOCK));
+    if(block_off < 0)
         return -1;
+    block = md_block_at(ctx, block_off);
 
     switch(line->type) {
         case MD_LINE_HR:
@@ -5840,12 +6001,13 @@ md_start_new_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* line)
     block->data = line->data;
     block->n_lines = 0;
 
-    ctx->current_block = block;
+    ctx->current_block = block_off;
     return 0;
 }
 
 /* Forward declarations */
-static int md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer);
+
+static int md_is_hr_line(const MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer);
 
 /* Eat from start of current (textual) block any reference definitions and/or
  * footnote definitions, and remember them.
@@ -5853,14 +6015,12 @@ static int md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer);
  * (Such definitions can only be at start of it as they cannot break a
  * paragraph.)
  */
+/* Returns the count of leading lines which are link reference definitions or
+ * footnote definitions (stored into ctx), or -1. */
 static int
-md_consume_link_reference_definitions(MD_CTX* ctx)
+md_scan_ref_defs(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines)
 {
-    MD_LINE* lines = (MD_LINE*) (ctx->current_block + 1);
-    MD_SIZE n_lines = ctx->current_block->n_lines;
     MD_SIZE n = 0;
-    bool inject_hr = false;
-    OFF ignored;
 
     while(n < n_lines) {
         int n_consumed = 0;
@@ -5889,9 +6049,39 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
         n += n_consumed;
     }
 
+    return (int) n;
+}
+
+static int
+md_consume_link_reference_definitions(MD_CTX* ctx)
+{
+    MD_SIZE n_lines = CURRENT_BLOCK->n_lines;
+    MD_LINE* lines;
+    int n;
+    bool inject_hr = false;
+    OFF ignored;
+
+    /* The definitions go to tables in ctx, so the lines must not be borrowed
+     * from it meanwhile: move the block bytes out for the scan. */
+    {
+        int old_alloc = ctx->alloc_block_bytes;
+        int alloc = 0;
+        char* _Owned _Nullable __counted_by_or_null(alloc) bytes = NULL;
+        _Set(bytes, alloc, _Take(ctx->block_bytes), old_alloc);
+        if(bytes == NULL)
+            return -1;
+        n = md_scan_ref_defs(ctx, md_lines_at(bytes, ctx->current_block, n_lines), n_lines);
+        free(_Take(ctx->block_bytes));
+        _Set(ctx->block_bytes, ctx->alloc_block_bytes, bytes, old_alloc);
+    }
+    if(n < 0)
+        return -1;
+
     /* If no link ref. def. was detected, leave the block intact. */
     if(n == 0)
         return 0;
+
+    lines = md_block_lines(ctx, ctx->current_block, n_lines);
 
     /* We may need to turn the first line after the link ref. def(s) into HR.
      * (https://github.com/mity/md4c/issues/414) */
@@ -5900,32 +6090,39 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
         n++;    /* Remove one more line below. */
     }
 
-    if(n == n_lines) {
+    if(n == (int) n_lines) {
         /* Undo the whole block. */
         ctx->n_block_bytes -= n_lines * sizeof(MD_LINE);
         ctx->n_block_bytes -= sizeof(MD_BLOCK);
-        ctx->current_block = NULL;
+        ctx->current_block = -1;
     } else {
         /* Remove some initial lines from the block. */
         memmove(lines, lines + n, (n_lines - n) * sizeof(MD_LINE));
-        ctx->current_block->n_lines -= n;
+        CURRENT_BLOCK->n_lines -= n;
         ctx->n_block_bytes -= n * sizeof(MD_LINE);
     }
 
     if(inject_hr) {
         MD_BLOCK* hr_block;
+        int hr_off;
 
-        hr_block = md_push_block_bytes(ctx, sizeof(MD_BLOCK));
-        if(hr_block == NULL)
+        hr_off = md_push_block_bytes(ctx, sizeof(MD_BLOCK));
+        if(hr_off < 0)
             return -1;
 
-        if(ctx->current_block != NULL) {
-            memmove(ctx->current_block + 1, ctx->current_block,
-                    (sizeof(MD_BLOCK) + ctx->current_block->n_lines * sizeof(MD_LINE)));
-            hr_block = ctx->current_block;
-            ctx->current_block++;
+        if(ctx->current_block >= 0) {
+            int len = (int) (sizeof(MD_BLOCK) + CURRENT_BLOCK->n_lines * sizeof(MD_LINE));
+            char* _Nullable bytes = ctx->block_bytes;
+            int cur = ctx->current_block;
+
+            if(bytes == NULL)
+                return -1;
+            memmove(bytes + cur + sizeof(MD_BLOCK), bytes + cur, len);
+            hr_off = ctx->current_block;
+            ctx->current_block += sizeof(MD_BLOCK);
         }
 
+        hr_block = md_block_at(ctx, hr_off);
         memset(hr_block, 0, sizeof(MD_BLOCK));
         hr_block->type = MD_BLOCK_HR;
     }
@@ -5938,40 +6135,40 @@ md_end_current_block(MD_CTX* ctx)
 {
     int ret = 0;
 
-    if(ctx->current_block == NULL)
+    if(ctx->current_block < 0)
         return ret;
 
     /* Check whether there is a reference definition. (We do this here instead
      * of in md_analyze_line() because reference definition can take multiple
      * lines.) */
-    if(ctx->current_block->type == MD_BLOCK_P  ||
-       (ctx->current_block->type == MD_BLOCK_H  &&  (ctx->current_block->flags & MD_BLOCK_SETEXT_HEADER)))
+    if(CURRENT_BLOCK->type == MD_BLOCK_P  ||
+       (CURRENT_BLOCK->type == MD_BLOCK_H  &&  (CURRENT_BLOCK->flags & MD_BLOCK_SETEXT_HEADER)))
     {
-        MD_LINE* lines = (MD_LINE*) (ctx->current_block + 1);
-        if(lines[0].beg < ctx->size  &&  CH(lines[0].beg) == _T('[')) {
+        OFF first_beg = md_block_lines(ctx, ctx->current_block, 1)[0].beg;
+        if(first_beg < ctx->size  &&  CH(first_beg) == _T('[')) {
             MD_CHECK(md_consume_link_reference_definitions(ctx));
-            if(ctx->current_block == NULL)
+            if(ctx->current_block < 0)
                 return ret;
         }
     }
 
-    if(ctx->current_block->type == MD_BLOCK_H  &&  (ctx->current_block->flags & MD_BLOCK_SETEXT_HEADER)) {
-        MD_SIZE n_lines = ctx->current_block->n_lines;
+    if(CURRENT_BLOCK->type == MD_BLOCK_H  &&  (CURRENT_BLOCK->flags & MD_BLOCK_SETEXT_HEADER)) {
+        MD_SIZE n_lines = CURRENT_BLOCK->n_lines;
 
         if(n_lines > 1) {
             /* Get rid of the underline. */
-            ctx->current_block->n_lines--;
+            CURRENT_BLOCK->n_lines--;
             ctx->n_block_bytes -= sizeof(MD_LINE);
         } else {
             /* Only the underline has left after eating the ref. defs.
              * Keep the line as beginning of a new ordinary paragraph. */
-            ctx->current_block->type = MD_BLOCK_P;
+            CURRENT_BLOCK->type = MD_BLOCK_P;
             return 0;
         }
     }
 
     /* Mark we are not building any block anymore. */
-    ctx->current_block = NULL;
+    ctx->current_block = -1;
 
 abort:
     return ret;
@@ -5980,14 +6177,15 @@ abort:
 static int
 md_add_line_into_current_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* analysis)
 {
-    MD_ASSERT(ctx->current_block != NULL);
+    MD_ASSERT(ctx->current_block >= 0);
 
-    if(ctx->current_block->type == MD_BLOCK_CODE || ctx->current_block->type == MD_BLOCK_HTML) {
+    if(CURRENT_BLOCK->type == MD_BLOCK_CODE || CURRENT_BLOCK->type == MD_BLOCK_HTML) {
         MD_VERBATIMLINE* line;
 
-        line = (MD_VERBATIMLINE*) md_push_block_bytes(ctx, sizeof(MD_VERBATIMLINE));
-        if(line == NULL)
+        int line_off = md_push_block_bytes(ctx, sizeof(MD_VERBATIMLINE));
+        if(line_off < 0)
             return -1;
+        line = md_verbatim_line_in(md_record_at(ctx, line_off));
 
         line->indent = analysis->indent;
         line->beg = analysis->beg;
@@ -5995,14 +6193,15 @@ md_add_line_into_current_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* analysis)
     } else {
         MD_LINE* line;
 
-        line = (MD_LINE*) md_push_block_bytes(ctx, sizeof(MD_LINE));
-        if(line == NULL)
+        int line_off = md_push_block_bytes(ctx, sizeof(MD_LINE));
+        if(line_off < 0)
             return -1;
+        line = md_line_in(md_record_at(ctx, line_off));
 
         line->beg = analysis->beg;
         line->end = analysis->end;
     }
-    ctx->current_block->n_lines++;
+    CURRENT_BLOCK->n_lines++;
 
     return 0;
 }
@@ -6012,13 +6211,15 @@ static int
 md_flush_blank_lines(MD_CTX* ctx)
 {
     MD_BLOCK* block;
+    int block_off;
 
     if(ctx->n_blank_lines == 0)
         return 0;
 
-    block = (MD_BLOCK*) md_push_block_bytes(ctx, sizeof(MD_BLOCK));
-    if(block == NULL)
+    block_off = md_push_block_bytes(ctx, sizeof(MD_BLOCK));
+    if(block_off < 0)
         return -1;
+    block = md_block_at(ctx, block_off);
 
     block->type = MD_BLOCK_BLANK;
     block->flags = 0;
@@ -6034,14 +6235,16 @@ md_push_container_bytes(MD_CTX* ctx, MD_BLOCKTYPE type, unsigned start,
                         unsigned data, unsigned flags)
 {
     MD_BLOCK* block;
+    int block_off;
     int ret = 0;
 
     MD_CHECK(md_flush_blank_lines(ctx));
     MD_CHECK(md_end_current_block(ctx));
 
-    block = (MD_BLOCK*) md_push_block_bytes(ctx, sizeof(MD_BLOCK));
-    if(block == NULL)
+    block_off = md_push_block_bytes(ctx, sizeof(MD_BLOCK));
+    if(block_off < 0)
         return -1;
+    block = md_block_at(ctx, block_off);
 
     block->type = type;
     block->flags = flags;
@@ -6059,7 +6262,7 @@ abort:
  ***********************/
 
 static int
-md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer)
+md_is_hr_line(const MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer)
 {
     OFF off = beg + 1;
     int n = 1;
@@ -6255,15 +6458,21 @@ out:
  * md_is_html_block_end_condition() */
 typedef struct TAG_tag TAG;
 struct TAG_tag {
-    const CHAR* name;
-    unsigned len    : 8;
+    CHAR name[12];
+    unsigned len;
+};
+
+typedef struct TAG_LIST_tag TAG_LIST;
+struct TAG_LIST_tag {
+    const TAG* _Static __counted_by(n) tags;
+    unsigned n;
 };
 
 #ifdef X
     #undef X
 #endif
 #define X(name)     { _T(name), (sizeof(_T(name))-1) / sizeof(CHAR) }
-#define Xend        { NULL, 0 }
+#define Xend        { _T(""), 0 }
 
 static const TAG t1[] = { X("pre"), X("script"), X("style"), X("textarea"), Xend };
 
@@ -6291,23 +6500,18 @@ static const TAG xx[] = { Xend };
 #undef X
 #undef Xend
 
+
 /* Returns type of the raw HTML block, or false if it is not HTML block.
  * (Refer to CommonMark specification for details about the types.)
  */
 static int
 md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
 {
-    /* Type 6 is started by a long list of allowed tags. We use two-level
-     * tree to speed-up the search. */
-    static const TAG* map6[26] = {
-        a6, b6, c6, d6, xx, f6, xx, h6, i6, xx, xx, l6, m6,
-        n6, o6, p6, xx, xx, s6, t6, u6, xx, xx, xx, xx, xx
-    };
     OFF off = beg + 1;
     int i;
 
     /* Check for type 1: <script, <pre, or <style */
-    for(i = 0; t1[i].name != NULL; i++) {
+    for(i = 0; t1[i].len != 0; i++) {
         if(off + t1[i].len <= ctx->size) {
             if(md_ascii_case_eq(STR(off), t1[i].name, t1[i].len)) {
                 OFF tmp = off + t1[i].len;
@@ -6350,9 +6554,29 @@ md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
             off++;
 
         slot = (ISUPPER(off) ? CH(off) - 'A' : CH(off) - 'a');
-        tags = map6[slot];
+        /* Type 6 is started by a long list of allowed tags, grouped by the
+         * first letter. (A switch, not a table of the lists: Safe C's
+         * ownership check cannot yet read a static table of addresses.) */
+        switch(slot) {
+            case 'a' - 'a':  tags = a6; break;
+            case 'b' - 'a':  tags = b6; break;
+            case 'c' - 'a':  tags = c6; break;
+            case 'd' - 'a':  tags = d6; break;
+            case 'f' - 'a':  tags = f6; break;
+            case 'h' - 'a':  tags = h6; break;
+            case 'i' - 'a':  tags = i6; break;
+            case 'l' - 'a':  tags = l6; break;
+            case 'm' - 'a':  tags = m6; break;
+            case 'n' - 'a':  tags = n6; break;
+            case 'o' - 'a':  tags = o6; break;
+            case 'p' - 'a':  tags = p6; break;
+            case 's' - 'a':  tags = s6; break;
+            case 't' - 'a':  tags = t6; break;
+            case 'u' - 'a':  tags = u6; break;
+            default:        tags = xx; break;
+        }
 
-        for(i = 0; tags[i].name != NULL; i++) {
+        for(i = 0; tags[i].len != 0; i++) {
             if(off + tags[i].len <= ctx->size) {
                 if(md_ascii_case_eq(STR(off), tags[i].name, tags[i].len)) {
                     OFF tmp = off + tags[i].len;
@@ -6387,13 +6611,13 @@ md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
 /* Case sensitive check whether there is a substring 'what' between 'beg'
  * and end of line. */
 static int
-md_line_contains(MD_CTX* ctx, OFF beg, const CHAR* what, SZ what_len, OFF* p_end)
+md_line_contains(MD_CTX* ctx, OFF beg, const CHAR* __counted_by(what_len) what, SZ what_len, OFF* p_end)
 {
     OFF i;
     for(i = beg; i + what_len < ctx->size; i++) {
         if(ISNEWLINE(i))
             break;
-        if(memcmp(STR(i), what, what_len * sizeof(CHAR)) == 0) {
+        if(md_ascii_eq(STR(i), what, what_len)) {
             *p_end = i + what_len;
             return true;
         }
@@ -6419,7 +6643,7 @@ md_is_html_block_end_condition(MD_CTX* ctx, OFF beg, OFF* p_end)
 
             while(off+1 < ctx->size  &&  !ISNEWLINE(off)) {
                 if(CH(off) == _T('<')  &&  CH(off+1) == _T('/')) {
-                    for(i = 0; t1[i].name != NULL; i++) {
+                    for(i = 0; t1[i].len != 0; i++) {
                         if(off + 2 + t1[i].len < ctx->size) {
                             if(md_ascii_case_eq(STR(off+2), t1[i].name, t1[i].len)  &&
                                CH(off+2+t1[i].len) == _T('>'))
@@ -6483,21 +6707,22 @@ static int
 md_push_container(MD_CTX* ctx, const MD_CONTAINER* container)
 {
     if(ctx->n_containers >= ctx->alloc_containers) {
-        MD_CONTAINER* new_containers;
-
-        ctx->alloc_containers = (ctx->alloc_containers > 0
+        int new_alloc = (ctx->alloc_containers > 0
                 ? ctx->alloc_containers + ctx->alloc_containers / 2
                 : 16);
-        new_containers = realloc(ctx->containers, ctx->alloc_containers * sizeof(MD_CONTAINER));
+        MD_CONTAINER* _Owned _Nullable new_containers =
+                    realloc(_Take(ctx->containers), new_alloc * sizeof(MD_CONTAINER));
         if(new_containers == NULL) {
             MD_LOG("realloc() failed.");
             return -1;
         }
 
-        ctx->containers = new_containers;
+        _Set(ctx->containers, ctx->alloc_containers, new_containers, new_alloc);
     }
 
-    memcpy(&ctx->containers[ctx->n_containers++], container, sizeof(MD_CONTAINER));
+    if(ctx->containers == NULL)
+        return -1;
+    CONTAINERS[ctx->n_containers++] = *container;
     return 0;
 }
 
@@ -6508,7 +6733,7 @@ md_enter_child_containers(MD_CTX* ctx, int n_children)
     int ret = 0;
 
     for(i = ctx->n_containers - n_children; i < ctx->n_containers; i++) {
-        MD_CONTAINER* c = &ctx->containers[i];
+        MD_CONTAINER* c = &CONTAINERS[i];
         int is_ordered_list = false;
 
         switch(c->ch) {
@@ -6523,15 +6748,18 @@ md_enter_child_containers(MD_CTX* ctx, int n_children)
                 /* Remember offset in ctx->block_bytes so we can revisit the
                  * block if we detect it is a loose list. */
                 MD_CHECK(md_end_current_block(ctx));
+                c = &CONTAINERS[i];
                 c->block_byte_off = ctx->n_block_bytes;
 
                 MD_CHECK(md_push_container_bytes(ctx,
                                 (is_ordered_list ? MD_BLOCK_OL : MD_BLOCK_UL),
                                 c->start, c->ch, MD_BLOCK_CONTAINER_OPENER));
+                c = &CONTAINERS[i];
                 MD_CHECK(md_push_container_bytes(ctx, MD_BLOCK_LI,
                                 c->task_mark_off,
                                 (c->is_task ? CH(c->task_mark_off) : 0),
                                 MD_BLOCK_CONTAINER_OPENER));
+                c = &CONTAINERS[i];
                 c->li_block_byte_end = ctx->n_block_bytes;
                 break;
 
@@ -6557,7 +6785,7 @@ md_leave_child_containers(MD_CTX* ctx, int n_keep)
     int ret = 0;
 
     while(ctx->n_containers > n_keep) {
-        MD_CONTAINER* c = &ctx->containers[ctx->n_containers-1];
+        MD_CONTAINER* c = &CONTAINERS[ctx->n_containers-1];
         int is_ordered_list = false;
 
         switch(c->ch) {
@@ -6572,6 +6800,7 @@ md_leave_child_containers(MD_CTX* ctx, int n_keep)
                 MD_CHECK(md_push_container_bytes(ctx, MD_BLOCK_LI,
                                 c->task_mark_off, (c->is_task ? CH(c->task_mark_off) : 0),
                                 MD_BLOCK_CONTAINER_CLOSER));
+                c = &CONTAINERS[ctx->n_containers-1];
                 MD_CHECK(md_push_container_bytes(ctx,
                                 (is_ordered_list ? MD_BLOCK_OL : MD_BLOCK_UL), 0,
                                 c->ch, MD_BLOCK_CONTAINER_CLOSER));
@@ -6699,7 +6928,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
     /* Given the indentation and block quote marks '>', determine how many of
      * the current containers are our parents. */
     while(n_parents < ctx->n_containers) {
-        MD_CONTAINER* c = &ctx->containers[n_parents];
+        MD_CONTAINER* c = &CONTAINERS[n_parents];
 
         if(c->ch == _T('>')  &&  line->indent < ctx->code_indent_offset  &&
             off < ctx->size  &&  CH(off) == _T('>'))
@@ -6732,7 +6961,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         if(n_brothers + n_children == 0) {
             n_implicit_parents_beg = n_parents;
 
-            while(n_parents < ctx->n_containers  &&  ctx->containers[n_parents].ch != _T('>')) {
+            while(n_parents < ctx->n_containers  &&  CONTAINERS[n_parents].ch != _T('>')) {
                 if(ctx->last_n_implicit_parents_beg <= n_parents  &&
                    n_parents <= ctx->last_n_implicit_parents_end  &&
                    ctx->last_n_implicit_parents_end - ctx->last_n_implicit_parents_beg > 0)
@@ -6821,7 +7050,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 ctx->consecutive_blank_lines++;
                 ctx->last_line_has_list_loosening_effect = (n_parents > 0  &&
                         n_brothers + n_children == 0  &&
-                        ctx->containers[n_parents-1].ch != _T('>'));
+                        CONTAINERS[n_parents-1].ch != _T('>'));
             }
             break;
         } else {
@@ -6830,12 +7059,12 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
              * (See https://github.com/mity/md4c/issues/6) */
             if(ctx->consecutive_blank_lines >= 2) {
                 if(n_parents > 0  &&  n_parents == ctx->n_containers  &&
-                   ctx->containers[n_parents-1].ch != _T('>')  &&
-                   n_brothers + n_children == 0  &&  ctx->current_block == NULL  &&
-                   ctx->n_block_bytes == ctx->containers[n_parents-1].li_block_byte_end  &&
-                   !ctx->containers[n_parents-1].li_has_content)
+                   CONTAINERS[n_parents-1].ch != _T('>')  &&
+                   n_brothers + n_children == 0  &&  ctx->current_block < 0  &&
+                   ctx->n_block_bytes == CONTAINERS[n_parents-1].li_block_byte_end  &&
+                   !CONTAINERS[n_parents-1].li_has_content)
                 {
-                    line->indent += ctx->containers[n_parents-1].contents_indent;
+                    line->indent += CONTAINERS[n_parents-1].contents_indent;
                     n_parents--;
                 }
             }
@@ -6874,7 +7103,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             OFF tmp;
 
             if(md_is_container_mark(ctx, line->indent, off, &tmp, &container)  &&
-               md_is_container_compatible(&ctx->containers[n_parents], &container))
+               md_is_container_compatible(&CONTAINERS[n_parents], &container))
             {
                 pivot_line = &md_dummy_blank_line;
 
@@ -6896,8 +7125,8 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                     line->indent--;
                 }
 
-                ctx->containers[n_parents].mark_indent = container.mark_indent;
-                ctx->containers[n_parents].contents_indent = container.contents_indent;
+                CONTAINERS[n_parents].mark_indent = container.mark_indent;
+                CONTAINERS[n_parents].contents_indent = container.contents_indent;
 
                 n_brothers++;
                 continue;
@@ -7017,7 +7246,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         {
             unsigned col_count;
 
-            if(ctx->current_block != NULL  &&  ctx->current_block->n_lines == 1  &&
+            if(ctx->current_block >= 0  &&  CURRENT_BLOCK->n_lines == 1  &&
                 md_is_table_underline(ctx, off, &off, &col_count))
             {
                 line->data = col_count;
@@ -7035,7 +7264,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
         /* Check for task mark. */
         if((ctx->parser.flags & MD_FLAG_TASKLISTS)  &&  n_brothers + n_children > 0  &&
-           ISANYOF_(ctx->containers[ctx->n_containers-1].ch, _T("-+*.)")))
+           ISANYOF_(CONTAINERS[ctx->n_containers-1].ch, _T("-+*.)")))
         {
             OFF tmp = off;
 
@@ -7045,9 +7274,13 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                ISANYOF(tmp+1, _T("xX "))  &&  CH(tmp+2) == _T(']')  &&
                (tmp + 3 == ctx->size  ||  ISBLANK(tmp+3)  ||  ISNEWLINE(tmp+3)))
             {
-                MD_CONTAINER* task_container = (n_children > 0 ? &ctx->containers[ctx->n_containers-1] : &container);
-                task_container->is_task = true;
-                task_container->task_mark_off = tmp + 1;
+                if(n_children > 0) {
+                    CONTAINERS[ctx->n_containers-1].is_task = true;
+                    CONTAINERS[ctx->n_containers-1].task_mark_off = tmp + 1;
+                } else {
+                    container.is_task = true;
+                    container.task_mark_off = tmp + 1;
+                }
                 off = tmp + 3;
                 while(off < ctx->size  &&  ISWHITESPACE(off))
                     off++;
@@ -7094,14 +7327,12 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         if(ctx->cr_horizon <= off  &&  ctx->cr_horizon < ctx->size) {
             OFF scan_from = MAX(off, ctx->cr_horizon);
             SZ scan_len = MIN(max_lookahead, ctx->size - scan_from);
-            const CHAR* ptr = (const CHAR*) md_memchr(ctx->text + scan_from, _T('\r'), scan_len);
-            ctx->cr_horizon = (ptr != NULL ? ptr - ctx->text : scan_from + scan_len);
+            ctx->cr_horizon = scan_from + md_find_char(ctx->text + scan_from, scan_len, _T('\r'));
         }
         if(ctx->lf_horizon <= off  &&  ctx->lf_horizon < ctx->size) {
             OFF scan_from = MAX(off, ctx->lf_horizon);
             SZ scan_len = MIN(max_lookahead, ctx->size - scan_from);
-            const CHAR* ptr = (const CHAR*) md_memchr(ctx->text + scan_from, _T('\n'), scan_len);
-            ctx->lf_horizon = (ptr != NULL ? ptr - ctx->text : scan_from + scan_len);
+            ctx->lf_horizon = scan_from + md_find_char(ctx->text + scan_from, scan_len, _T('\n'));
         }
         off = MIN(ctx->cr_horizon, ctx->lf_horizon);
     }
@@ -7136,9 +7367,9 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
     /* If we belong to a list after seeing a blank line, the list is loose. */
     if(prev_line_has_list_loosening_effect  &&  line->type != MD_LINE_BLANK  &&  n_parents + n_brothers > 0) {
-        MD_CONTAINER* c = &ctx->containers[n_parents + n_brothers - 1];
+        MD_CONTAINER* c = &CONTAINERS[n_parents + n_brothers - 1];
         if(c->ch != _T('>')) {
-            MD_BLOCK* block = (MD_BLOCK*) (((char*)ctx->block_bytes) + c->block_byte_off);
+            MD_BLOCK* block = md_block_at(ctx, c->block_byte_off);
             block->flags |= MD_BLOCK_LOOSE_LIST;
         }
     }
@@ -7149,25 +7380,27 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
     /* Enter any container we found a mark for. */
     if(n_brothers > 0) {
+        OFF task_mark_off = CONTAINERS[n_parents].task_mark_off;
+        CHAR task_mark_ch = (CONTAINERS[n_parents].is_task ? CH(task_mark_off) : 0);
         MD_ASSERT(n_brothers == 1);
         MD_CHECK(md_push_container_bytes(ctx, MD_BLOCK_LI,
-                    ctx->containers[n_parents].task_mark_off,
-                    (ctx->containers[n_parents].is_task ? CH(ctx->containers[n_parents].task_mark_off) : 0),
+                    task_mark_off,
+                    task_mark_ch,
                     MD_BLOCK_CONTAINER_CLOSER));
         MD_CHECK(md_push_container_bytes(ctx, MD_BLOCK_LI,
                     container.task_mark_off,
                     (container.is_task ? CH(container.task_mark_off) : 0),
                     MD_BLOCK_CONTAINER_OPENER));
-        ctx->containers[n_parents].li_block_byte_end = ctx->n_block_bytes;
-        ctx->containers[n_parents].li_has_content = false;
-        ctx->containers[n_parents].is_task = container.is_task;
-        ctx->containers[n_parents].task_mark_off = container.task_mark_off;
+        CONTAINERS[n_parents].li_block_byte_end = ctx->n_block_bytes;
+        CONTAINERS[n_parents].li_has_content = false;
+        CONTAINERS[n_parents].is_task = container.is_task;
+        CONTAINERS[n_parents].task_mark_off = container.task_mark_off;
     }
 
     if(n_children > 0) {
         /* Check for admonition tag. */
         if((ctx->parser.flags & MD_FLAG_ADMONITIONS)  &&  n_children > 0  &&
-           ctx->containers[ctx->n_containers-1].ch == _T('>')  &&  line->type == MD_LINE_TEXT  &&
+           CONTAINERS[ctx->n_containers-1].ch == _T('>')  &&  line->type == MD_LINE_TEXT  &&
            3 < line->end - line->beg  && line->end - line->beg < 16  &&
            CH(line->beg) == _T('[') && CH(line->beg+1) == _T('!') && CH(line->end-1) == _T(']'))
         {
@@ -7175,10 +7408,10 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
             for(i = 0; i < SIZEOF_ARRAY(MD_ADMONITION_TAGS); i++) {
                 if(line->end - line->beg == md_strlen(MD_ADMONITION_TAGS[i]) + 3  &&
-                   md_ascii_case_eq(STR(line->beg+2), MD_ADMONITION_TAGS[i], line->end - line->beg - 3))
+                   md_ascii_case_eq(STR(line->beg+2), __null_terminated_to_indexable(MD_ADMONITION_TAGS[i]), line->end - line->beg - 3))
                 {
-                    ctx->containers[ctx->n_containers-1].is_admonition = true;
-                    ctx->containers[ctx->n_containers-1].admonition_type = i;
+                    CONTAINERS[ctx->n_containers-1].is_admonition = true;
+                    CONTAINERS[ctx->n_containers-1].admonition_type = i;
                     line->type = MD_LINE_BLANK;
                     break;
                 }
@@ -7191,8 +7424,8 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
     /* Reference definitions can remove their blocks without emptying the item. */
     if(line->type != MD_LINE_BLANK  &&  line->beg < line->end  &&
-       ctx->n_containers > 0  &&  ctx->containers[ctx->n_containers-1].ch != _T('>'))
-        ctx->containers[ctx->n_containers-1].li_has_content = true;
+       ctx->n_containers > 0  &&  CONTAINERS[ctx->n_containers-1].ch != _T('>'))
+        CONTAINERS[ctx->n_containers-1].li_has_content = true;
 
     ctx->last_n_implicit_parents_beg = n_implicit_parents_beg;
     ctx->last_n_implicit_parents_end = n_implicit_parents_end;
@@ -7201,10 +7434,22 @@ abort:
     return ret;
 }
 
-static int
-md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANALYSIS* line)
+/* pivot_line is a line of md_process_doc()'s line_buf[] here (a text line),
+ * never the const md_dummy_blank_line. */
+__unsafe static void
+md_pivot_to_table(const MD_LINE_ANALYSIS* pivot_line)
 {
-    const MD_LINE_ANALYSIS* pivot_line = *p_pivot_line;
+    ((MD_LINE_ANALYSIS*)pivot_line)->type = MD_LINE_TABLE;
+}
+
+#define MD_PIVOT_KEEP   0
+#define MD_PIVOT_DUMMY  1   /* md_dummy_blank_line */
+#define MD_PIVOT_LINE   2   /* the line just processed */
+
+/* Sets *p_pivot to say what the next pivot line is. */
+static int
+md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS* pivot_line, MD_LINE_ANALYSIS* line, int* p_pivot)
+{
     int ret = 0;
 
     /* Blank line ends current leaf block. */
@@ -7215,7 +7460,7 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
          * their text (beg < end), and must not be counted. */
         if((ctx->parser.flags & MD_FLAG_PRESERVEBLANKLINES)  &&  line->beg >= line->end)
             ctx->n_blank_lines++;
-        *p_pivot_line = &md_dummy_blank_line;
+        *p_pivot = MD_PIVOT_DUMMY;
         return 0;
     }
 
@@ -7234,37 +7479,37 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
         MD_CHECK(md_start_new_block(ctx, line));
         MD_CHECK(md_add_line_into_current_block(ctx, line));
         MD_CHECK(md_end_current_block(ctx));
-        *p_pivot_line = &md_dummy_blank_line;
+        *p_pivot = MD_PIVOT_DUMMY;
         return 0;
     }
 
     /* MD_LINE_SETEXTUNDERLINE changes meaning of the current block and ends it. */
     if(line->type == MD_LINE_SETEXTUNDERLINE) {
-        MD_ASSERT(ctx->current_block != NULL);
-        ctx->current_block->type = MD_BLOCK_H;
-        ctx->current_block->data = line->data;
-        ctx->current_block->flags |= MD_BLOCK_SETEXT_HEADER;
+        MD_ASSERT(ctx->current_block >= 0);
+        CURRENT_BLOCK->type = MD_BLOCK_H;
+        CURRENT_BLOCK->data = line->data;
+        CURRENT_BLOCK->flags |= MD_BLOCK_SETEXT_HEADER;
         MD_CHECK(md_add_line_into_current_block(ctx, line));
         MD_CHECK(md_end_current_block(ctx));
-        if(ctx->current_block == NULL) {
-            *p_pivot_line = &md_dummy_blank_line;
+        if(ctx->current_block < 0) {
+            *p_pivot = MD_PIVOT_DUMMY;
         } else {
             /* This happens if we have consumed all the body as link ref. defs.
              * and downgraded the underline into start of a new paragraph block. */
             line->type = MD_LINE_TEXT;
-            *p_pivot_line = line;
+            *p_pivot = MD_PIVOT_LINE;
         }
         return 0;
     }
 
     /* MD_LINE_TABLEUNDERLINE changes meaning of the current block. */
     if(line->type == MD_LINE_TABLEUNDERLINE) {
-        MD_ASSERT(ctx->current_block != NULL);
-        MD_ASSERT(ctx->current_block->n_lines == 1);
-        ctx->current_block->type = MD_BLOCK_TABLE;
-        ctx->current_block->data = line->data;
+        MD_ASSERT(ctx->current_block >= 0);
+        MD_ASSERT(CURRENT_BLOCK->n_lines == 1);
+        CURRENT_BLOCK->type = MD_BLOCK_TABLE;
+        CURRENT_BLOCK->data = line->data;
         MD_ASSERT(pivot_line != &md_dummy_blank_line);
-        ((MD_LINE_ANALYSIS*)pivot_line)->type = MD_LINE_TABLE;
+        md_pivot_to_table(pivot_line);
         MD_CHECK(md_add_line_into_current_block(ctx, line));
         return 0;
     }
@@ -7274,9 +7519,9 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
         MD_CHECK(md_end_current_block(ctx));
 
     /* The current line may start a new block. */
-    if(ctx->current_block == NULL) {
+    if(ctx->current_block < 0) {
         MD_CHECK(md_start_new_block(ctx, line));
-        *p_pivot_line = line;
+        *p_pivot = MD_PIVOT_LINE;
     }
 
     /* In all other cases the line is just a continuation of the current block. */
@@ -7287,22 +7532,26 @@ abort:
 }
 
 static int
-md_process_footnote_def(MD_CTX* ctx, MD_FOOTNOTE_DEF* def)
+md_process_footnote_def(MD_CTX* ctx, const MD_LINE* __counted_by(n_lines) lines, MD_SIZE n_lines,
+                        unsigned def_index)
 {
+    MD_FOOTNOTE_DEF* def;
     MD_BLOCK_FOOTNOTE_DEF_DETAIL det;
     MD_ATTRIBUTE_BUILD label_build = { 0 };
     int ret = 0;
 
-    memset(&det, 0, sizeof(MD_BLOCK_FOOTNOTE_DEF_DETAIL));
+    if(ctx->footnote_hashtable.defs == NULL)
+        return -1;
+    def = &ctx->footnote_hashtable.defs[def_index];
     det.id = def->index;
     det.ref_count = def->ref_count;
-    MD_CHECK(md_build_attribute(ctx, def->entry.label, def->entry.label_size, 0,
+    MD_CHECK(md_build_attribute(ctx, md_def_label(ctx, def), def->label_size, 0,
                                 &det.label, &label_build));
 
-    MD_ENTER_BLOCK(MD_BLOCK_FOOTNOTE_DEF, &det);
-    MD_CHECK(md_process_normal_block_contents(ctx, def->content_lines,
+    MD_ENTER_BLOCK(MD_BLOCK_FOOTNOTE_DEF, md_detail_footnote_def(&det));
+    MD_CHECK(md_process_normal_block_contents(ctx, lines + def->content_lines_off,
                                               def->n_content_lines));
-    MD_LEAVE_BLOCK(MD_BLOCK_FOOTNOTE_DEF, &det);
+    MD_LEAVE_BLOCK(MD_BLOCK_FOOTNOTE_DEF, md_detail_footnote_def(&det));
 
 abort:
     md_free_attribute(ctx, &label_build);
@@ -7314,6 +7563,9 @@ abort:
 static int
 md_process_footnote_defs(MD_CTX* ctx)
 {
+    SZ old_alloc = 0;
+    unsigned alloc_lines = 0;
+    MD_LINE* _Owned _Nullable __counted_by_or_null(alloc_lines) lines = NULL;
     unsigned i;
     int ret = 0;
 
@@ -7322,27 +7574,52 @@ md_process_footnote_defs(MD_CTX* ctx)
 
     /* Keep definitions in place because the label hash table points into them.
      * A definition may first be referenced while rendering another one. */
-    ctx->footnote_order = malloc(ctx->footnote_hashtable.n_defs * sizeof(*ctx->footnote_order));
-    if(ctx->footnote_order == NULL) {
-        MD_LOG("malloc() failed.");
-        return -1;
+    {
+        unsigned* _Owned _Nullable order = malloc(ctx->footnote_hashtable.n_defs * sizeof(unsigned));
+        if(order == NULL) {
+            MD_LOG("malloc() failed.");
+            return -1;
+        }
+        free(_Take(ctx->footnote_order));
+        _Set(ctx->footnote_order, ctx->n_footnote_order, order, ctx->footnote_hashtable.n_defs);
     }
+    if(ctx->footnote_order == NULL  ||  ctx->footnote_hashtable.defs == NULL)
+        return -1;
+
     for(i = 0; i < ctx->footnote_hashtable.n_defs; i++) {
-        MD_FOOTNOTE_DEF* def = &ctx->footnote_hashtable.footnote_defs[i];
-        if(def->index != 0)
-            ctx->footnote_order[def->index - 1] = def;
+        unsigned index = ctx->footnote_hashtable.defs[i].index;
+        if(index != 0)
+            ctx->footnote_order[index - 1] = i;
+    }
+
+    /* Processing changes ctx while it reads the lines, so move the footnote
+     * lines out of ctx meanwhile. */
+    old_alloc = ctx->alloc_footnote_lines;
+    _Set(lines, alloc_lines, _Take(ctx->footnote_lines), old_alloc);
+    if(lines == NULL) {
+        ret = -1;
+        goto abort;
     }
 
     MD_ENTER_BLOCK(MD_BLOCK_FOOTNOTE_DEF_SECTION, NULL);
-
-    for(i = 0; i < ctx->next_footnote_index; i++)
-        MD_CHECK(md_process_footnote_def(ctx, ctx->footnote_order[i]));
-
+    for(i = 0; i < ctx->next_footnote_index; i++) {
+        unsigned def_index;
+        if(ctx->footnote_order == NULL) {
+            ret = -1;
+            goto abort;
+        }
+        def_index = ctx->footnote_order[i];
+        MD_CHECK(md_process_footnote_def(ctx, lines, ctx->n_footnote_lines, def_index));
+    }
     MD_LEAVE_BLOCK(MD_BLOCK_FOOTNOTE_DEF_SECTION, NULL);
 
 abort:
-    free(ctx->footnote_order);
-    ctx->footnote_order = NULL;
+    if(lines != NULL)
+    {
+        free(_Take(ctx->footnote_lines));
+        _Set(ctx->footnote_lines, ctx->alloc_footnote_lines, lines, old_alloc);
+    }
+    free(_Take(ctx->footnote_order));
     return ret;
 }
 
@@ -7350,6 +7627,7 @@ static int
 md_process_doc(MD_CTX *ctx)
 {
     const MD_LINE_ANALYSIS* pivot_line = &md_dummy_blank_line;
+    int pivot;
     MD_LINE_ANALYSIS line_buf[2];
     MD_LINE_ANALYSIS* line = &line_buf[0];
     OFF off = 0;
@@ -7362,7 +7640,12 @@ md_process_doc(MD_CTX *ctx)
             line = (line == &line_buf[0] ? &line_buf[1] : &line_buf[0]);
 
         MD_CHECK(md_analyze_line(ctx, off, &off, pivot_line, line));
-        MD_CHECK(md_process_line(ctx, &pivot_line, line));
+        pivot = MD_PIVOT_KEEP;
+        MD_CHECK(md_process_line(ctx, pivot_line, line, &pivot));
+        if(pivot == MD_PIVOT_DUMMY)
+            pivot_line = &md_dummy_blank_line;
+        else if(pivot == MD_PIVOT_LINE)
+            pivot_line = line;
     }
 
     MD_CHECK(md_end_current_block(ctx));
@@ -7415,10 +7698,23 @@ abort:
  ***  Public API  ***
  ********************/
 
-int
-md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userdata)
+/* The only place where the text and userdata get their _Static: see MD_CTX. */
+__unsafe static void
+md_set_text(MD_CTX* ctx, const CHAR* __counted_by(size) text, SZ size, void* _Nullable userdata)
 {
-    MD_CTX ctx;
+    ctx->text = text;
+    ctx->size = size;
+    /* md4c never reads through userdata, only hands it to the callbacks. */
+    ctx->userdata = userdata;
+}
+
+static const CHAR md_empty_text[1] = { 0 };
+
+int
+md_parse(const MD_CHAR* _Nullable __counted_by_or_null(size) text, MD_SIZE size,
+         const MD_PARSER* parser, void* _Nullable userdata)
+{
+    MD_CTX ctx = { .text = md_empty_text, .size = 0, .parser = *parser, .current_block = -1 };
     int i;
     int ret;
 
@@ -7429,21 +7725,20 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
     }
 
     /* Setup context structure. */
-    memset(&ctx, 0, sizeof(MD_CTX));
-    ctx.text = text;
-    ctx.size = size;
-    memcpy(&ctx.parser, parser, sizeof(MD_PARSER));
-    ctx.userdata = userdata;
+    if(text != NULL)
+        md_set_text(&ctx, text, size, userdata);
+    else
+        md_set_text(&ctx, md_empty_text, 0, userdata);
     ctx.code_indent_offset = (ctx.parser.flags & MD_FLAG_NOINDENTEDCODEBLOCKS) ? (OFF)(-1) : 4;
     md_build_mark_char_map(&ctx);
-    ctx.ref_def_hashtable.def_size = sizeof(MD_REF_DEF);
+
     ctx.max_ref_def_output = 16 * MIN(size, (MD_SIZE)(1024 * 1024 / 16));
-    ctx.footnote_hashtable.def_size = sizeof(MD_FOOTNOTE_DEF);
+
 
     /* Reset all mark stacks and lists. */
     for(i = 0; i < (int) SIZEOF_ARRAY(ctx.opener_stacks); i++)
         ctx.opener_stacks[i].top = -1;
-    ctx.ptr_stack.top = -1;
+
     ctx.unresolved_link_head = -1;
     ctx.unresolved_link_tail = -1;
     ctx.table_cell_boundaries_head = -1;
@@ -7453,12 +7748,15 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
     ret = md_process_doc(&ctx);
 
     /* Clean-up. */
-    md_free_ref_defs(&ctx);
-    md_free_footnote_defs(&ctx);
-    free(ctx.buffer);
-    free(ctx.marks);
-    free(ctx.block_bytes);
-    free(ctx.containers);
+    md_free_label_hashtable(&ctx.ref_def_hashtable);
+    md_free_label_hashtable(&ctx.footnote_hashtable);
+    free(_Take(ctx.footnote_lines));
+    free(_Take(ctx.pool));
+    free(_Take(ctx.footnote_order));
+    free(_Take(ctx.buffer));
+    free(_Take(ctx.marks));
+    free(_Take(ctx.block_bytes));
+    free(_Take(ctx.containers));
 
     return ret;
 }

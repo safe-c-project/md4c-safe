@@ -23,6 +23,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "safec.h"
 #include "cmdline.h"
 
 #include <stdio.h>
@@ -37,31 +38,58 @@
 #define CMDLINE_AUXBUF_SIZE     32
 
 
+/* The character at index k of s, or '\0' when k is past the end. */
+static char
+char_at(const char* s, size_t k)
+{
+    while(k > 0  &&  *s != '\0') {
+        s++;
+        k--;
+    }
+    return *s;
+}
+
+/* The suffix of s starting at index k, or the empty suffix when k is past
+ * the end. */
+static const char*
+skip(const char* s, size_t k)
+{
+    while(k > 0  &&  *s != '\0') {
+        s++;
+        k--;
+    }
+    return s;
+}
+
+#define ARG(k)  argv[(k)]
+
 
 static int
-cmdline_handle_short_opt_group(const CMDLINE_OPTION* options, const char* arggroup,
-        int (*callback)(int /*optval*/, const char* /*arg*/, void* /*userdata*/),
-        void* userdata)
+cmdline_handle_short_opt_group(const CMDLINE_OPTION* __counted_by(nopt) options, size_t nopt,
+        const char* arggroup,
+        int (*callback)(int /*optval*/, const char* _Nullable /*arg*/, void* _Nullable /*userdata*/),
+        void* _Nullable userdata)
 {
-    const CMDLINE_OPTION* opt;
-    int i;
+    const char* __null_terminated p;
     int ret = 0;
 
-    for(i = 0; arggroup[i] != '\0'; i++) {
-        for(opt = options; opt->id != 0; opt++) {
-            if(arggroup[i] == opt->shortname)
+    for(p = arggroup; *p != '\0'; p++) {
+        size_t oi;
+
+        for(oi = 0; oi < nopt; oi++) {
+            if(*p == options[oi].shortname)
                 break;
         }
 
-        if(opt->id != 0  &&  !(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG)) {
-            ret = callback(opt->id, NULL, userdata);
+        if(oi < nopt  &&  !(options[oi].flags & CMDLINE_OPTFLAG_REQUIREDARG)) {
+            ret = callback(options[oi].id, NULL, userdata);
         } else {
             /* Unknown option. */
             char badoptname[3];
             badoptname[0] = '-';
-            badoptname[1] = arggroup[i];
+            badoptname[1] = *p;
             badoptname[2] = '\0';
-            ret = callback((opt->id != 0 ? CMDLINE_OPTID_MISSINGARG : CMDLINE_OPTID_UNKNOWN),
+            ret = callback((oi < nopt ? CMDLINE_OPTID_MISSINGARG : CMDLINE_OPTID_UNKNOWN),
                             badoptname, userdata);
         }
 
@@ -73,11 +101,12 @@ cmdline_handle_short_opt_group(const CMDLINE_OPTION* options, const char* arggro
 }
 
 int
-cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
-        int (*callback)(int /*optval*/, const char* /*arg*/, void* /*userdata*/),
-        void* userdata)
+cmdline_read(const CMDLINE_OPTION* __counted_by(nopt) options, size_t nopt,
+        int argc, const char* _Nonnull __null_terminated _Static const* _Nonnull __counted_by(argc) argv,
+        int (*callback)(int /*optval*/, const char* _Nullable /*arg*/, void* _Nullable /*userdata*/),
+        void* _Nullable userdata)
 {
-    const CMDLINE_OPTION* opt;
+    size_t oi;
     char auxbuf[CMDLINE_AUXBUF_SIZE+1];
     int fast_optarg_decision = 1;
     int after_doubledash = 0;
@@ -89,53 +118,56 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
     /* Check whether there is any CMDLINE_OPTFLAG_COMPILERLIKE option with
      * a name not starting with '-'. That would imply we can to check for
      * non-option arguments only after refusing all such options. */
-    for(opt = options; opt->id != 0; opt++) {
-        if((opt->flags & CMDLINE_OPTFLAG_COMPILERLIKE)  &&  opt->longname[0] != '-')
+    for(oi = 0; oi < nopt; oi++) {
+        if((options[oi].flags & CMDLINE_OPTFLAG_COMPILERLIKE)  &&  options[oi].longname != NULL
+                &&  options[oi].longname[0] != '-')
             fast_optarg_decision = 0;
     }
 
     while(i < argc) {
-        if(after_doubledash  ||  strcmp(argv[i], "-") == 0) {
+        if(after_doubledash  ||  strcmp(ARG(i), "-") == 0) {
             /* Non-option argument.
              * Standalone "-" usually means "read from stdin" or "write to
              * stdout" so treat it always as a non-option. */
-            ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
-        } else if(strcmp(argv[i], "--") == 0) {
+            ret = callback(CMDLINE_OPTID_NONE, ARG(i), userdata);
+        } else if(strcmp(ARG(i), "--") == 0) {
             /* End of options. All the remaining tokens are non-options
              * even if they start with a dash. */
             after_doubledash = 1;
-        } else if(fast_optarg_decision  &&  argv[i][0] != '-') {
+        } else if(fast_optarg_decision  &&  char_at(ARG(i), 0) != '-') {
             /* Non-option argument. */
-            ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
+            ret = callback(CMDLINE_OPTID_NONE, ARG(i), userdata);
         } else {
-            for(opt = options; opt->id != 0; opt++) {
-                if(opt->flags & CMDLINE_OPTFLAG_COMPILERLIKE) {
+            for(oi = 0; oi < nopt; oi++) {
+                const CMDLINE_OPTION* opt = &options[oi];
+
+                if((opt->flags & CMDLINE_OPTFLAG_COMPILERLIKE)  &&  opt->longname != NULL) {
                     size_t len = strlen(opt->longname);
-                    if(strncmp(argv[i], opt->longname, len) == 0) {
+                    if(strncmp(ARG(i), opt->longname, len) == 0) {
                         /* Compiler-like option. */
-                        if(argv[i][len] != '\0')
-                            ret = callback(opt->id, argv[i] + len, userdata);
+                        if(char_at(ARG(i), len) != '\0')
+                            ret = callback(opt->id, skip(ARG(i), len), userdata);
                         else if(i+1 < argc)
-                            ret = callback(opt->id, argv[++i], userdata);
+                            ret = callback(opt->id, ARG(++i), userdata);
                         else
                             ret = callback(CMDLINE_OPTID_MISSINGARG, opt->longname, userdata);
                         break;
                     }
-                } else if(opt->longname != NULL  &&  strncmp(argv[i], "--", 2) == 0) {
+                } else if(opt->longname != NULL  &&  strncmp(ARG(i), "--", 2) == 0) {
                     size_t len = strlen(opt->longname);
-                    if(strncmp(argv[i]+2, opt->longname, len) == 0) {
+                    if(strncmp(skip(ARG(i), 2), opt->longname, len) == 0) {
                         /* Regular long option. */
-                        if(argv[i][2+len] == '\0') {
+                        if(char_at(ARG(i), 2+len) == '\0') {
                             /* with no argument provided. */
                             if(!(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG))
                                 ret = callback(opt->id, NULL, userdata);
                             else
-                                ret = callback(CMDLINE_OPTID_MISSINGARG, argv[i], userdata);
+                                ret = callback(CMDLINE_OPTID_MISSINGARG, ARG(i), userdata);
                             break;
-                        } else if(argv[i][2+len] == '=') {
+                        } else if(char_at(ARG(i), 2+len) == '=') {
                             /* with an argument provided. */
                             if(opt->flags & (CMDLINE_OPTFLAG_OPTIONALARG | CMDLINE_OPTFLAG_REQUIREDARG)) {
-                                ret = callback(opt->id, argv[i]+2+len+1, userdata);
+                                ret = callback(opt->id, skip(ARG(i), 2+len+1), userdata);
                             } else {
                                 snprintf(auxbuf, CMDLINE_AUXBUF_SIZE, "--%s", opt->longname);
                                 ret = callback(CMDLINE_OPTID_BOGUSARG, auxbuf, userdata);
@@ -145,52 +177,63 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
                             continue;
                         }
                     }
-                } else if(opt->shortname != '\0'  &&  argv[i][0] == '-') {
-                    if(argv[i][1] == opt->shortname) {
+                } else if(opt->shortname != '\0'  &&  char_at(ARG(i), 0) == '-') {
+                    if(char_at(ARG(i), 1) == opt->shortname) {
                         /* Regular short option. */
                         if(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG) {
-                            if(argv[i][2] != '\0')
-                                ret = callback(opt->id, argv[i]+2, userdata);
+                            if(char_at(ARG(i), 2) != '\0')
+                                ret = callback(opt->id, skip(ARG(i), 2), userdata);
                             else if(i+1 < argc)
-                                ret = callback(opt->id, argv[++i], userdata);
+                                ret = callback(opt->id, ARG(++i), userdata);
                             else
-                                ret = callback(CMDLINE_OPTID_MISSINGARG, argv[i], userdata);
+                                ret = callback(CMDLINE_OPTID_MISSINGARG, ARG(i), userdata);
                             break;
                         } else {
                             ret = callback(opt->id, NULL, userdata);
 
                             /* There might be more (argument-less) short options
                              * grouped together. */
-                            if(ret == 0  &&  argv[i][2] != '\0')
-                                ret = cmdline_handle_short_opt_group(options, argv[i]+2, callback, userdata);
+                            if(ret == 0  &&  char_at(ARG(i), 2) != '\0')
+                                ret = cmdline_handle_short_opt_group(options, nopt, skip(ARG(i), 2), callback, userdata);
                             break;
                         }
                     }
                 }
             }
 
-            if(opt->id == 0) {  /* still not handled? */
-                if(argv[i][0] != '-') {
+            if(oi == nopt) {  /* still not handled? */
+                if(char_at(ARG(i), 0) != '-') {
                     /* Non-option argument. */
-                    ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
+                    ret = callback(CMDLINE_OPTID_NONE, ARG(i), userdata);
                 } else {
                     /* Unknown option. */
-                    char* badoptname = argv[i];
+                    const char* badoptname = ARG(i);
+                    int stripped = 0;
 
                     if(strncmp(badoptname, "--", 2) == 0) {
                         /* Strip any argument from the long option. */
-                        char* assignment = strchr(badoptname, '=');
-                        if(assignment != NULL) {
-                            size_t len = assignment - badoptname;
+                        size_t len = 0;
+                        const char* q = badoptname;
+                        while(*q != '\0'  &&  *q != '=') {
+                            q++;
+                            len++;
+                        }
+                        if(*q == '=') {
+                            const char* src = badoptname;
+                            size_t k;
                             if(len > CMDLINE_AUXBUF_SIZE)
                                 len = CMDLINE_AUXBUF_SIZE;
-                            strncpy(auxbuf, badoptname, len);
+                            for(k = 0; k < len; k++, src++)
+                                auxbuf[k] = *src;
                             auxbuf[len] = '\0';
-                            badoptname = auxbuf;
+                            stripped = 1;
                         }
                     }
 
-                    ret = callback(CMDLINE_OPTID_UNKNOWN, badoptname, userdata);
+                    if(stripped)
+                        ret = callback(CMDLINE_OPTID_UNKNOWN, auxbuf, userdata);
+                    else
+                        ret = callback(CMDLINE_OPTID_UNKNOWN, badoptname, userdata);
                 }
             }
         }

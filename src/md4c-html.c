@@ -23,11 +23,14 @@
  * IN THE SOFTWARE.
  */
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "safec.h"
 #include "md4c-html.h"
 #include "entity.h"
+#include "md4c-scan.h"
 
 
 #ifdef _WIN32
@@ -46,9 +49,10 @@
 
 
 typedef struct MD_HTML_tag MD_HTML;
+typedef void (*APPEND_FN)(MD_HTML*, const MD_CHAR* __counted_by(size), MD_SIZE size);
 struct MD_HTML_tag {
-    void (*process_output)(const MD_CHAR*, MD_SIZE, void*);
-    void* userdata;
+    void (*process_output)(const MD_CHAR* __counted_by(size), MD_SIZE size, void* _Nullable);
+    void* _Unchecked _Nullable userdata;
     unsigned flags;
     int image_nesting_level;
     char escape_map[256];
@@ -69,33 +73,33 @@ struct MD_HTML_tag {
 
 
 static inline void
-render_verbatim(MD_HTML* r, const MD_CHAR* text, MD_SIZE size)
+render_verbatim(MD_HTML* r, const MD_CHAR* __counted_by(size) text, MD_SIZE size)
 {
-    r->process_output(text, size, r->userdata);
+    __unsafe { r->process_output(text, size, r->userdata); }
+}
+
+static inline void
+render_cstr(MD_HTML* r, const char* __null_terminated str)
+{
+    const char* __indexable p = __null_terminated_to_indexable(str);
+    MD_SIZE n = (MD_SIZE) strlen(str);
+    render_verbatim(r, p, n);
 }
 
 /* Keep this as a macro. Most compiler should then be smart enough to replace
  * the strlen() call with a compile-time constant if the string is a C literal. */
 #define RENDER_VERBATIM(r, verbatim)                                    \
-        render_verbatim((r), (verbatim), (MD_SIZE) (strlen(verbatim)))
+        render_cstr((r), (verbatim))
 
 
 static void
-render_html_escaped(MD_HTML* r, const MD_CHAR* data, MD_SIZE size)
+render_html_escaped(MD_HTML* r, const MD_CHAR* __counted_by(size) data, MD_SIZE size)
 {
     MD_OFFSET beg = 0;
     MD_OFFSET off = 0;
 
-    /* Some characters need to be escaped in normal HTML text. */
-    #define NEED_HTML_ESC(ch)   (r->escape_map[(unsigned char)(ch)] & NEED_HTML_ESC_FLAG)
-
     while(1) {
-        /* Optimization: Use some loop unrolling. */
-        while(off + 3 < size  &&  !NEED_HTML_ESC(data[off+0])  &&  !NEED_HTML_ESC(data[off+1])
-                              &&  !NEED_HTML_ESC(data[off+2])  &&  !NEED_HTML_ESC(data[off+3]))
-            off += 4;
-        while(off < size  &&  !NEED_HTML_ESC(data[off]))
-            off++;
+        off = (MD_OFFSET) md_scan(data, size, off, size, r->escape_map, NEED_HTML_ESC_FLAG);
 
         if(off > beg)
             render_verbatim(r, data + beg, off - beg);
@@ -117,7 +121,7 @@ render_html_escaped(MD_HTML* r, const MD_CHAR* data, MD_SIZE size)
 }
 
 static void
-render_url_escaped(MD_HTML* r, const MD_CHAR* data, MD_SIZE size)
+render_url_escaped(MD_HTML* r, const MD_CHAR* __counted_by(size) data, MD_SIZE size)
 {
     static const MD_CHAR hex_chars[] = "0123456789ABCDEF";
     MD_OFFSET beg = 0;
@@ -166,11 +170,11 @@ hex_val(char ch)
 
 static void
 render_utf8_codepoint(MD_HTML* r, unsigned codepoint,
-                      void (*fn_append)(MD_HTML*, const MD_CHAR*, MD_SIZE))
+                      APPEND_FN fn_append)
 {
     static const MD_CHAR utf8_replacement_char[] = { (char)0xef, (char)0xbf, (char)0xbd };
 
-    unsigned char utf8[4];
+    char utf8[4];
     size_t n;
 
     if(codepoint <= 0x7f) {
@@ -195,7 +199,7 @@ render_utf8_codepoint(MD_HTML* r, unsigned codepoint,
 
     if(0 < codepoint  &&  codepoint <= 0x10ffff
             &&  (codepoint < 0xd800 || codepoint > 0xdfff))
-        fn_append(r, (char*)utf8, (MD_SIZE)n);
+        fn_append(r, utf8, (MD_SIZE)n);
     else
         fn_append(r, utf8_replacement_char, 3);
 }
@@ -203,8 +207,8 @@ render_utf8_codepoint(MD_HTML* r, unsigned codepoint,
 /* Translate entity to its UTF-8 equivalent, or output the verbatim one
  * if such entity is unknown (or if the translation is disabled). */
 static void
-render_entity(MD_HTML* r, const MD_CHAR* text, MD_SIZE size,
-              void (*fn_append)(MD_HTML*, const MD_CHAR*, MD_SIZE))
+render_entity(MD_HTML* r, const MD_CHAR* __counted_by(size) text, MD_SIZE size,
+              APPEND_FN fn_append)
 {
     if(r->flags & MD_HTML_FLAG_VERBATIM_ENTITIES) {
         render_verbatim(r, text, size);
@@ -245,26 +249,114 @@ render_entity(MD_HTML* r, const MD_CHAR* text, MD_SIZE size,
     fn_append(r, text, size);
 }
 
-static void
-render_attribute(MD_HTML* r, const MD_ATTRIBUTE* attr,
-                 void (*fn_append)(MD_HTML*, const MD_CHAR*, MD_SIZE))
+/* MD_ATTRIBUTE keeps its text, and the number of substrings, implicit:
+ * substr_offsets is ascending and ends with an offset equal to size, and
+ * substr_types has one entry per substring. The __unsafe blocks in these four
+ * functions are the only reads of those pointers; render_attribute_parts is
+ * bounds-checked. */
+__unsafe static MD_SIZE
+attribute_offset_count(const MD_ATTRIBUTE* attr)
 {
-    int i;
+    MD_SIZE n = 0;
 
-    for(i = 0; attr->substr_offsets[i] < attr->size; i++) {
-        MD_TEXTTYPE type = attr->substr_types[i];
-        MD_OFFSET off = attr->substr_offsets[i];
-        MD_SIZE size = attr->substr_offsets[i+1] - off;
-        const MD_CHAR* text = attr->text + off;
+    /* The loop stops at the terminating offset, so it reads only what md4c.c wrote. */
+    const MD_OFFSET* offs = __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, UINT_MAX);
+    while(offs[n] < attr->size)
+        n++;
+    return n + 1;
+}
+
+static const MD_TEXTTYPE* __counted_by(m - 1)
+attribute_types(const MD_ATTRIBUTE* attr, MD_SIZE m)
+{
+    /* m - 1 substrings, one type each. */
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_TEXTTYPE*, attr->substr_types, (m - 1) * sizeof(MD_TEXTTYPE)); }
+}
+
+static const MD_OFFSET* __counted_by(m)
+attribute_offsets(const MD_ATTRIBUTE* attr, MD_SIZE m)
+{
+    /* m - 1 substrings plus the terminating offset. */
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_OFFSET*, attr->substr_offsets, m * sizeof(MD_OFFSET)); }
+}
+
+/* The text of an attribute: size characters, or null. */
+static const MD_CHAR* _Nullable __counted_by_or_null(size)
+attribute_text(const MD_ATTRIBUTE* attr, MD_SIZE size)
+{
+    __unsafe { return __unsafe_forge_bidi_indexable(const MD_CHAR* _Nullable, attr->text, size); }
+}
+
+static void
+render_attribute_parts(MD_HTML* r,
+                       const MD_CHAR* _Nullable __counted_by_or_null(size) text, MD_SIZE size,
+                       const MD_TEXTTYPE* __counted_by(m - 1) types,
+                       const MD_OFFSET* __counted_by(m) offsets, MD_SIZE m,
+                       APPEND_FN fn_append)
+{
+    MD_SIZE i;
+
+    if(text == NULL)
+        return;
+
+    for(i = 0; i + 1 < m; i++) {
+        MD_TEXTTYPE type = types[i];
+        MD_OFFSET off = offsets[i];
+        MD_SIZE len = offsets[i+1] - off;
+        _Slice(const MD_CHAR, sub, text, off, len);
 
         switch(type) {
             case MD_TEXT_NULLCHAR:  render_utf8_codepoint(r, 0x0000, render_verbatim); break;
-            case MD_TEXT_ENTITY:    render_entity(r, text, size, fn_append); break;
-            default:                fn_append(r, text, size); break;
+            case MD_TEXT_ENTITY:    render_entity(r, sub, sub_n, fn_append); break;
+            default:                fn_append(r, sub, sub_n); break;
         }
     }
 }
 
+static void
+render_attribute(MD_HTML* r, const MD_ATTRIBUTE* attr,
+                 APPEND_FN fn_append)
+{
+    MD_SIZE m = attribute_offset_count(attr);
+
+    render_attribute_parts(r, attribute_text(attr, attr->size), attr->size,
+                           attribute_types(attr, m), attribute_offsets(attr, m), m,
+                           fn_append);
+}
+
+
+/* md4c.c passes a pointer to the matching DETAIL struct for each block and span
+ * type that has one, and the renderer userdata is the MD_HTML given to md_parse().
+ * Each helper is the only unchecked step for its type; NULL is trapped. */
+__unsafe static MD_HTML*
+html_from_user(void* _Nullable user)
+{
+    if(user == NULL) __builtin_trap();
+    return user;
+}
+
+__unsafe static void*
+user_from_html(MD_HTML* r)
+{
+    return r;
+}
+
+#define DETAIL_FROM(T) \
+    __unsafe static const T* detail_##T(void* _Nullable detail) \
+    { if(detail == NULL) __builtin_trap(); return detail; }
+
+DETAIL_FROM(MD_BLOCK_OL_DETAIL)
+DETAIL_FROM(MD_BLOCK_LI_DETAIL)
+DETAIL_FROM(MD_BLOCK_H_DETAIL)
+DETAIL_FROM(MD_BLOCK_CODE_DETAIL)
+DETAIL_FROM(MD_BLOCK_TD_DETAIL)
+DETAIL_FROM(MD_BLOCK_FOOTNOTE_DEF_DETAIL)
+DETAIL_FROM(MD_BLOCK_ADMONITION_DETAIL)
+DETAIL_FROM(MD_BLOCK_BLANK_DETAIL)
+DETAIL_FROM(MD_SPAN_A_DETAIL)
+DETAIL_FROM(MD_SPAN_IMG_DETAIL)
+DETAIL_FROM(MD_SPAN_WIKILINK_DETAIL)
+DETAIL_FROM(MD_SPAN_FOOTNOTE_REF_DETAIL)
 
 static void
 render_open_ol_block(MD_HTML* r, const MD_BLOCK_OL_DETAIL* det)
@@ -277,7 +369,7 @@ render_open_ol_block(MD_HTML* r, const MD_BLOCK_OL_DETAIL* det)
     }
 
     snprintf(buf, sizeof(buf), "<ol start=\"%u\">\n", det->start);
-    RENDER_VERBATIM(r, buf);
+    render_verbatim(r, buf, (MD_SIZE) strlen(buf));
 }
 
 static void
@@ -303,9 +395,10 @@ render_open_code_block(MD_HTML* r, const MD_BLOCK_CODE_DETAIL* det)
     RENDER_VERBATIM(r, "<pre><code");
 
     /* If known, output the HTML 5 attribute class="language-LANGNAME". */
-    if(det->lang.text != NULL) {
+    const MD_CHAR* _Nullable lang = attribute_text(&det->lang, det->lang.size);
+    if(lang != NULL) {
         RENDER_VERBATIM(r, " class=\"");
-        if(det->lang.size < 9  ||  strncmp(det->lang.text, "language-", 9) != 0) {
+        if(det->lang.size < 9  ||  memcmp(lang, "language-", 9) != 0) {
             RENDER_VERBATIM(r, "language-");
         }
         render_attribute(r, &det->lang, render_html_escaped);
@@ -316,7 +409,7 @@ render_open_code_block(MD_HTML* r, const MD_BLOCK_CODE_DETAIL* det)
 }
 
 static void
-render_open_td_block(MD_HTML* r, const MD_CHAR* cell_type, const MD_BLOCK_TD_DETAIL* det)
+render_open_td_block(MD_HTML* r, const char* cell_type, const MD_BLOCK_TD_DETAIL* det)
 {
     RENDER_VERBATIM(r, "<");
     RENDER_VERBATIM(r, cell_type);
@@ -435,42 +528,42 @@ render_blank_block(MD_HTML* r, const MD_BLOCK_BLANK_DETAIL* det)
 }
 
 static int
-enter_block_callback(MD_BLOCKTYPE type, void* detail, void* userdata)
+enter_block_callback(MD_BLOCKTYPE type, void* _Nullable detail, void* _Nullable userdata)
 {
-    static const MD_CHAR* head[6] = { "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>" };
-    MD_HTML* r = (MD_HTML*) userdata;
+    static const char* _Static const head[6] = { "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>" };
+    MD_HTML* r = html_from_user(userdata);
 
     switch(type) {
         case MD_BLOCK_DOC:      /* noop */ break;
         case MD_BLOCK_QUOTE:    RENDER_VERBATIM(r, "<blockquote>\n"); break;
         case MD_BLOCK_UL:       RENDER_VERBATIM(r, "<ul>\n"); break;
-        case MD_BLOCK_OL:       render_open_ol_block(r, (const MD_BLOCK_OL_DETAIL*)detail); break;
-        case MD_BLOCK_LI:       render_open_li_block(r, (const MD_BLOCK_LI_DETAIL*)detail); break;
+        case MD_BLOCK_OL:       render_open_ol_block(r, detail_MD_BLOCK_OL_DETAIL(detail)); break;
+        case MD_BLOCK_LI:       render_open_li_block(r, detail_MD_BLOCK_LI_DETAIL(detail)); break;
         case MD_BLOCK_HR:       RENDER_VERBATIM(r, (r->flags & MD_HTML_FLAG_XHTML) ? "<hr />\n" : "<hr>\n"); break;
-        case MD_BLOCK_H:        RENDER_VERBATIM(r, head[((MD_BLOCK_H_DETAIL*)detail)->level - 1]); break;
-        case MD_BLOCK_CODE:     render_open_code_block(r, (const MD_BLOCK_CODE_DETAIL*) detail); break;
+        case MD_BLOCK_H:        RENDER_VERBATIM(r, head[(detail_MD_BLOCK_H_DETAIL(detail))->level - 1]); break;
+        case MD_BLOCK_CODE:     render_open_code_block(r, detail_MD_BLOCK_CODE_DETAIL(detail)); break;
         case MD_BLOCK_HTML:     /* noop */ break;
         case MD_BLOCK_P:        RENDER_VERBATIM(r, "<p>"); break;
         case MD_BLOCK_TABLE:    RENDER_VERBATIM(r, "<table>\n"); break;
         case MD_BLOCK_THEAD:    RENDER_VERBATIM(r, "<thead>\n"); break;
         case MD_BLOCK_TBODY:    RENDER_VERBATIM(r, "<tbody>\n"); break;
         case MD_BLOCK_TR:       RENDER_VERBATIM(r, "<tr>\n"); break;
-        case MD_BLOCK_TH:       render_open_td_block(r, "th", (MD_BLOCK_TD_DETAIL*)detail); break;
-        case MD_BLOCK_TD:       render_open_td_block(r, "td", (MD_BLOCK_TD_DETAIL*)detail); break;
+        case MD_BLOCK_TH:       render_open_td_block(r, "th", detail_MD_BLOCK_TD_DETAIL(detail)); break;
+        case MD_BLOCK_TD:       render_open_td_block(r, "td", detail_MD_BLOCK_TD_DETAIL(detail)); break;
         case MD_BLOCK_FOOTNOTE_DEF_SECTION: RENDER_VERBATIM(r, "<section class=\"footnotes\">\n<ol>\n"); break;
-        case MD_BLOCK_FOOTNOTE_DEF: render_open_footnote_def_block(r, (MD_BLOCK_FOOTNOTE_DEF_DETAIL*)detail); break;
-        case MD_BLOCK_ADMONITION:   render_open_admonition_block(r, (const MD_BLOCK_ADMONITION_DETAIL*) detail); break;
-        case MD_BLOCK_BLANK:    render_blank_block(r, (const MD_BLOCK_BLANK_DETAIL*) detail); break;
+        case MD_BLOCK_FOOTNOTE_DEF: render_open_footnote_def_block(r, detail_MD_BLOCK_FOOTNOTE_DEF_DETAIL(detail)); break;
+        case MD_BLOCK_ADMONITION:   render_open_admonition_block(r, detail_MD_BLOCK_ADMONITION_DETAIL(detail)); break;
+        case MD_BLOCK_BLANK:    render_blank_block(r, detail_MD_BLOCK_BLANK_DETAIL(detail)); break;
     }
 
     return 0;
 }
 
 static int
-leave_block_callback(MD_BLOCKTYPE type, void* detail, void* userdata)
+leave_block_callback(MD_BLOCKTYPE type, void* _Nullable detail, void* _Nullable userdata)
 {
-    static const MD_CHAR* head[6] = { "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n" };
-    MD_HTML* r = (MD_HTML*) userdata;
+    static const char* _Static const head[6] = { "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n" };
+    MD_HTML* r = html_from_user(userdata);
 
     switch(type) {
         case MD_BLOCK_DOC:      /* noop */ break;
@@ -479,7 +572,7 @@ leave_block_callback(MD_BLOCKTYPE type, void* detail, void* userdata)
         case MD_BLOCK_OL:       RENDER_VERBATIM(r, "</ol>\n"); break;
         case MD_BLOCK_LI:       RENDER_VERBATIM(r, "</li>\n"); break;
         case MD_BLOCK_HR:       /*noop*/ break;
-        case MD_BLOCK_H:        RENDER_VERBATIM(r, head[((MD_BLOCK_H_DETAIL*)detail)->level - 1]); break;
+        case MD_BLOCK_H:        RENDER_VERBATIM(r, head[(detail_MD_BLOCK_H_DETAIL(detail))->level - 1]); break;
         case MD_BLOCK_CODE:     RENDER_VERBATIM(r, "</code></pre>\n"); break;
         case MD_BLOCK_HTML:     /* noop */ break;
         case MD_BLOCK_P:        RENDER_VERBATIM(r, "</p>\n"); break;
@@ -490,7 +583,7 @@ leave_block_callback(MD_BLOCKTYPE type, void* detail, void* userdata)
         case MD_BLOCK_TH:       RENDER_VERBATIM(r, "</th>\n"); break;
         case MD_BLOCK_TD:       RENDER_VERBATIM(r, "</td>\n"); break;
         case MD_BLOCK_FOOTNOTE_DEF_SECTION: RENDER_VERBATIM(r, "</ol>\n</section>\n"); break;
-        case MD_BLOCK_FOOTNOTE_DEF: render_close_footnote_def_block(r, (MD_BLOCK_FOOTNOTE_DEF_DETAIL*)detail); break;
+        case MD_BLOCK_FOOTNOTE_DEF: render_close_footnote_def_block(r, detail_MD_BLOCK_FOOTNOTE_DEF_DETAIL(detail)); break;
         case MD_BLOCK_ADMONITION:   RENDER_VERBATIM(r, "</div>\n"); break;
         case MD_BLOCK_BLANK:    /* noop (fully emitted on enter) */ break;
     }
@@ -499,9 +592,9 @@ leave_block_callback(MD_BLOCKTYPE type, void* detail, void* userdata)
 }
 
 static int
-enter_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
+enter_span_callback(MD_SPANTYPE type, void* _Nullable detail, void* _Nullable userdata)
 {
-    MD_HTML* r = (MD_HTML*) userdata;
+    MD_HTML* r = html_from_user(userdata);
     int inside_img = (r->image_nesting_level > 0);
 
     /* We are inside a Markdown image label. Markdown allows to use any emphasis
@@ -527,8 +620,8 @@ enter_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
         case MD_SPAN_EM:                RENDER_VERBATIM(r, "<em>"); break;
         case MD_SPAN_STRONG:            RENDER_VERBATIM(r, "<strong>"); break;
         case MD_SPAN_U:                 RENDER_VERBATIM(r, "<u>"); break;
-        case MD_SPAN_A:                 render_open_a_span(r, (MD_SPAN_A_DETAIL*) detail); break;
-        case MD_SPAN_IMG:               render_open_img_span(r, (MD_SPAN_IMG_DETAIL*) detail); break;
+        case MD_SPAN_A:                 render_open_a_span(r, detail_MD_SPAN_A_DETAIL(detail)); break;
+        case MD_SPAN_IMG:               render_open_img_span(r, detail_MD_SPAN_IMG_DETAIL(detail)); break;
         case MD_SPAN_CODE:              RENDER_VERBATIM(r, "<code>"); break;
         case MD_SPAN_INS:               RENDER_VERBATIM(r, "<ins>"); break;
         case MD_SPAN_DEL:               RENDER_VERBATIM(r, "<del>"); break;
@@ -538,17 +631,17 @@ enter_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
         case MD_SPAN_MARK:              RENDER_VERBATIM(r, "<mark>"); break;
         case MD_SPAN_LATEXMATH:         RENDER_VERBATIM(r, "<x-equation>"); break;
         case MD_SPAN_LATEXMATH_DISPLAY: RENDER_VERBATIM(r, "<x-equation type=\"display\">"); break;
-        case MD_SPAN_WIKILINK:          render_open_wikilink_span(r, (MD_SPAN_WIKILINK_DETAIL*) detail); break;
-        case MD_SPAN_FOOTNOTE_REF:      render_open_footnote_ref_span(r, (MD_SPAN_FOOTNOTE_REF_DETAIL*) detail); break;
+        case MD_SPAN_WIKILINK:          render_open_wikilink_span(r, detail_MD_SPAN_WIKILINK_DETAIL(detail)); break;
+        case MD_SPAN_FOOTNOTE_REF:      render_open_footnote_ref_span(r, detail_MD_SPAN_FOOTNOTE_REF_DETAIL(detail)); break;
     }
 
     return 0;
 }
 
 static int
-leave_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
+leave_span_callback(MD_SPANTYPE type, void* _Nullable detail, void* _Nullable userdata)
 {
-    MD_HTML* r = (MD_HTML*) userdata;
+    MD_HTML* r = html_from_user(userdata);
 
     if(type == MD_SPAN_IMG)
         r->image_nesting_level--;
@@ -560,7 +653,7 @@ leave_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
         case MD_SPAN_STRONG:            RENDER_VERBATIM(r, "</strong>"); break;
         case MD_SPAN_U:                 RENDER_VERBATIM(r, "</u>"); break;
         case MD_SPAN_A:                 RENDER_VERBATIM(r, "</a>"); break;
-        case MD_SPAN_IMG:               render_close_img_span(r, (MD_SPAN_IMG_DETAIL*) detail); break;
+        case MD_SPAN_IMG:               render_close_img_span(r, detail_MD_SPAN_IMG_DETAIL(detail)); break;
         case MD_SPAN_CODE:              RENDER_VERBATIM(r, "</code>"); break;
         case MD_SPAN_INS:               RENDER_VERBATIM(r, "</ins>"); break;
         case MD_SPAN_DEL:               RENDER_VERBATIM(r, "</del>"); break;
@@ -578,9 +671,9 @@ leave_span_callback(MD_SPANTYPE type, void* detail, void* userdata)
 }
 
 static int
-text_callback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
+text_callback(MD_TEXTTYPE type, const MD_CHAR* __counted_by(size) text, MD_SIZE size, void* _Nullable userdata)
 {
-    MD_HTML* r = (MD_HTML*) userdata;
+    MD_HTML* r = html_from_user(userdata);
 
     switch(type) {
         case MD_TEXT_NULLCHAR:  render_utf8_codepoint(r, 0x0000, render_verbatim); break;
@@ -607,19 +700,22 @@ text_callback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdat
 }
 
 static void
-debug_log_callback(const char* msg, void* userdata)
+debug_log_callback(const char* msg, void* _Nullable userdata)
 {
-    MD_HTML* r = (MD_HTML*) userdata;
+    MD_HTML* r = html_from_user(userdata);
     if(r->flags & MD_HTML_FLAG_DEBUG)
         fprintf(stderr, "MD4C: %s\n", msg);
 }
 
 int
-md_html(const MD_CHAR* input, MD_SIZE input_size,
-        void (*process_output)(const MD_CHAR*, MD_SIZE, void*),
-        void* userdata, unsigned parser_flags, unsigned renderer_flags)
+md_html(const MD_CHAR* _Nullable __counted_by_or_null(input_size) input, MD_SIZE input_size,
+        void (*process_output)(const MD_CHAR* __counted_by(size), MD_SIZE size, void* _Nullable),
+        void* _Nullable userdata, unsigned parser_flags, unsigned renderer_flags)
 {
-    MD_HTML render = { process_output, userdata, renderer_flags, 0, { 0 } };
+    MD_HTML render = { 0 };
+    render.process_output = process_output;
+    render.userdata = userdata;
+    render.flags = renderer_flags;
     int i;
 
     MD_PARSER parser = {
@@ -646,13 +742,21 @@ md_html(const MD_CHAR* input, MD_SIZE input_size,
     }
 
     /* Consider skipping UTF-8 byte order mark (BOM). */
+    MD_SIZE skip = 0;
     if(renderer_flags & MD_HTML_FLAG_SKIP_UTF8_BOM  &&  sizeof(MD_CHAR) == 1) {
         static const MD_CHAR bom[3] = { (char)0xef, (char)0xbb, (char)0xbf };
-        if(input_size >= sizeof(bom)  &&  memcmp(input, bom, sizeof(bom)) == 0) {
-            input += sizeof(bom);
-            input_size -= sizeof(bom);
-        }
+        if(input != NULL  &&  input_size >= sizeof(bom)  &&  memcmp(input, bom, sizeof(bom)) == 0)
+            skip = sizeof(bom);
     }
 
-    return md_parse(input, input_size, &parser, (void*) &render);
+    if(input == NULL)
+        {
+        void* __single user = user_from_html(&render);
+        return md_parse(NULL, 0, &parser, user);
+    }
+    {
+        _Slice(const MD_CHAR, body, input, skip, input_size - skip);
+        void* __single user = user_from_html(&render);
+        return md_parse(body, body_n, &parser, user);
+    }
 }

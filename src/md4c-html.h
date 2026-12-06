@@ -56,9 +56,9 @@
  * Returns -1 on error (if md_parse() fails.)
  * Returns 0 on success.
  */
-int md_html(const MD_CHAR* input, MD_SIZE input_size,
-            void (*process_output)(const MD_CHAR*, MD_SIZE, void*),
-            void* userdata, unsigned parser_flags, unsigned renderer_flags);
+int md_html(const MD_CHAR* MD_NULLABLE MD_COUNTED_BY_OR_NULL(input_size) input, MD_SIZE input_size,
+            void (*process_output)(const MD_CHAR* MD_COUNTED_BY(size), MD_SIZE size, void* MD_NULLABLE),
+            void* MD_NULLABLE userdata, unsigned parser_flags, unsigned renderer_flags);
 
 
 #ifdef __cplusplus
